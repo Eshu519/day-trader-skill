@@ -4,7 +4,7 @@ import os
 import sys
 import tempfile
 import types
-from unittest.mock import patch
+from unittest.mock import patch, mock_open
 
 from _load import load
 
@@ -70,6 +70,73 @@ class ActiveOrderGuard(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid LTP"):
                 auto_loop.record_broker_ltp("IDEA.NS", 0, "megabull", path)
             self.assertFalse(os.path.exists(path))
+
+    def test_select_signal_falls_through_to_next_best(self):
+        hits = [
+            {"symbol": "AAA.NS", "price": 10.0, "volume": 300, "rsi": 50},
+            {"symbol": "BBB.NS", "price": 20.0, "volume": 200, "rsi": 50},
+            {"symbol": "CCC.NS", "price": 30.0, "volume": 100, "rsi": 50},
+        ]
+        active_map = {"AAA.NS": (True, "an active broker order"),
+                      "BBB.NS": (False, ""),
+                      "CCC.NS": (False, "")}
+        with patch.object(auto_loop, "has_in_progress_order",
+                          side_effect=lambda s, b: active_map[s]):
+            best, skipped = auto_loop.select_signal(hits, "megabull", top_n=3)
+        self.assertEqual(best["symbol"], "BBB.NS")
+        self.assertEqual([s["symbol"] for s in skipped], ["AAA.NS"])
+
+    def test_select_signal_returns_none_when_all_top3_open(self):
+        hits = [
+            {"symbol": "AAA.NS", "price": 10.0, "volume": 300, "rsi": 50},
+            {"symbol": "BBB.NS", "price": 20.0, "volume": 200, "rsi": 50},
+            {"symbol": "CCC.NS", "price": 30.0, "volume": 100, "rsi": 50},
+            {"symbol": "DDD.NS", "price": 40.0, "volume": 50, "rsi": 50},
+        ]
+        with patch.object(auto_loop, "has_in_progress_order",
+                          return_value=(True, "an open broker position")):
+            best, skipped = auto_loop.select_signal(hits, "megabull", top_n=3)
+        self.assertIsNone(best)
+        self.assertEqual([s["symbol"] for s in skipped], ["AAA.NS", "BBB.NS", "CCC.NS"])
+
+    def test_select_signal_ignores_hits_beyond_top3(self):
+        hits = [
+            {"symbol": "AAA.NS", "price": 10.0, "volume": 400, "rsi": 50},
+            {"symbol": "BBB.NS", "price": 20.0, "volume": 300, "rsi": 50},
+            {"symbol": "CCC.NS", "price": 30.0, "volume": 200, "rsi": 50},
+            {"symbol": "DDD.NS", "price": 40.0, "volume": 100, "rsi": 50},
+        ]
+        with patch.object(auto_loop, "has_in_progress_order",
+                          return_value=(True, "an active broker order")):
+            best, skipped = auto_loop.select_signal(hits, "megabull", top_n=3)
+        self.assertIsNone(best)
+        self.assertNotIn("DDD.NS", [s["symbol"] for s in skipped])
+
+    def test_select_signal_tries_next_on_check_failure(self):
+        hits = [
+            {"symbol": "AAA.NS", "price": 10.0, "volume": 300, "rsi": 50},
+            {"symbol": "BBB.NS", "price": 20.0, "volume": 200, "rsi": 50},
+        ]
+        def fake_check(symbol, broker):
+            if symbol == "AAA.NS":
+                raise RuntimeError("API unavailable")
+            return False, ""
+        with patch.object(auto_loop, "has_in_progress_order", side_effect=fake_check), \
+             patch("builtins.open", mock_open()), \
+             patch("os.makedirs"):
+            best, skipped = auto_loop.select_signal(hits, "megabull", top_n=3)
+        self.assertEqual(best["symbol"], "BBB.NS")
+        self.assertEqual(skipped[0]["symbol"], "AAA.NS")
+
+    def test_rank_hits_orders_by_volume_with_rsi_penalty(self):
+        hits = [
+            {"symbol": "LOWVOL.NS", "volume": 100, "rsi": 50},
+            {"symbol": "HIGHVOL.NS", "volume": 500, "rsi": 50},
+            {"symbol": "EXTREME.NS", "volume": 500, "rsi": 95},
+        ]
+        ranked = auto_loop.rank_hits(hits)
+        self.assertEqual(ranked[0]["symbol"], "HIGHVOL.NS")
+        self.assertEqual(ranked[-1]["symbol"], "LOWVOL.NS")
 
     def test_groww_ltp_uses_quote_last_price_and_exchange_symbol(self):
         class FakeGrowwAPI:

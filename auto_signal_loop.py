@@ -203,18 +203,53 @@ def scan_universe(universe_file, limit=500):
         print(f"Failed to read watchlist: {e}")
         return []
 
-def pick_best_hit(hits):
-    """Pick the best hit based on volume and RSI."""
+def rank_hits(hits):
+    """Rank hits by volume, penalizing extreme RSI. Best first."""
     if not hits:
-        return None
-    # Sort by volume descending, prefer RSI 30-70 (not oversold/overbought)
+        return []
     def score(h):
         vol = h.get("volume", 0)
         rsi = h.get("rsi", 50)
-        # Penalize extreme RSI
         rsi_penalty = abs(rsi - 50) / 50
         return vol * (1 - rsi_penalty * 0.5)
-    return max(hits, key=score)
+    return sorted(hits, key=score, reverse=True)
+
+def pick_best_hit(hits):
+    """Pick the best hit based on volume and RSI."""
+    ranked = rank_hits(hits)
+    return ranked[0] if ranked else None
+
+def select_signal(hits, broker, top_n=3):
+    """Walk the top-N ranked hits and return the first whose instrument has no
+    active order/position. Returns (candidate, skipped). candidate is None when
+    every top-N signal is unavailable."""
+    ranked = rank_hits(hits)
+    skipped = []
+    for candidate in ranked[:top_n]:
+        symbol = candidate["symbol"]
+        try:
+            active, reason = has_in_progress_order(symbol, broker)
+        except Exception as e:
+            print("Could not verify existing %s orders/positions for %s; trying next signal: %s: %s"
+                  % (broker, symbol, type(e).__name__, e))
+            log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "symbol": symbol,
+                         "status": "active_order_check_failed"}
+            os.makedirs("trader/state", exist_ok=True)
+            with open("trader/state/auto.json", "a") as f:
+                f.write(json.dumps(log_entry) + "\n")
+            skipped.append({"symbol": symbol, "reason": "check failed: %s" % e})
+            continue
+        if active:
+            print("Skipping %s: %s already exists." % (symbol, reason))
+            log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "symbol": symbol,
+                         "status": "active_order_skipped", "reason": reason}
+            os.makedirs("trader/state", exist_ok=True)
+            with open("trader/state/auto.json", "a") as f:
+                f.write(json.dumps(log_entry) + "\n")
+            skipped.append({"symbol": symbol, "reason": reason})
+            continue
+        return candidate, skipped
+    return None, skipped
 
 def check_news(symbol):
     """Run trader-news on a symbol."""
@@ -352,38 +387,17 @@ def main():
         india_hits = scan_universe("trader/universe_india.txt", limit=500)
         print(f"  India hits: {len(india_hits)}")
 
-        best = pick_best_hit(india_hits)
+        broker = current_broker()
+        ranked = rank_hits(india_hits)
+        best, skipped = select_signal(india_hits, broker, top_n=3)
 
         if best:
             symbol = best["symbol"]
             price = best["price"]
             rsi = best.get("rsi", 0)
             setups = best.get("setups", [])
-            print("\nBest signal: %s (scanner daily close Rs%.2f; RSI %s, setups: %s)"
+            print("\nBest available signal: %s (scanner daily close Rs%.2f; RSI %s, setups: %s)"
                   % (symbol, price, rsi, setups))
-
-            broker = current_broker()
-            try:
-                active, reason = has_in_progress_order(symbol, broker)
-            except Exception as e:
-                print("Could not verify existing %s orders/positions for %s; skipping this cycle: %s: %s"
-                      % (broker, symbol, type(e).__name__, e))
-                log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "symbol": symbol,
-                             "status": "active_order_check_failed"}
-                os.makedirs("trader/state", exist_ok=True)
-                with open("trader/state/auto.json", "a") as f:
-                    f.write(json.dumps(log_entry) + "\n")
-                time.sleep(INTERVAL)
-                continue
-            if active:
-                print("Skipping %s: %s already exists." % (symbol, reason))
-                log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "symbol": symbol,
-                             "status": "active_order_skipped", "reason": reason}
-                os.makedirs("trader/state", exist_ok=True)
-                with open("trader/state/auto.json", "a") as f:
-                    f.write(json.dumps(log_entry) + "\n")
-                time.sleep(INTERVAL)
-                continue
 
             print("Checking news...")
             news_out, news_ok = check_news(symbol)
@@ -488,8 +502,14 @@ def main():
                 "order_placed": order_ok
             }
         else:
-            print("No signals found")
-            log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "status": "no_signals"}
+            if ranked:
+                print("All top %d signals already have active orders/positions or could not be verified; skipping this cycle."
+                      % min(3, len(ranked)))
+                log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "status": "top_signals_unavailable",
+                             "skipped": skipped}
+            else:
+                print("No signals found")
+                log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "status": "no_signals"}
 
         os.makedirs("trader/state", exist_ok=True)
         with open("trader/state/auto.json", "a") as f:
