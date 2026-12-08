@@ -195,11 +195,8 @@ def _get_token():
     groww = GrowwAPI(_token)
     return _token
 
-# Initialize on import
-try:
-    _get_token()
-except Exception as e:
-    print(f"Warning: Groww client not initialized: {e}")
+# Token is obtained lazily inside _proxy_call() after the proxy is enabled,
+# so Groww binds the access token to the whitelisted IPv6 address.
 
 # Constants from growwapi
 EXCHANGE_NSE = GrowwAPI.EXCHANGE_NSE
@@ -216,18 +213,35 @@ def _proxy_call(func, *args, **kwargs):
     
     Verifies egress IP before the call, enables the proxy for the duration,
     and restores original requests functions afterwards.
+    
+    The proxy is enabled BEFORE obtaining the token so that Groww binds the
+    access token to the whitelisted IPv6 address (not the local ISP IP).
+    When proxy is enabled, GROWW_API_TOKEN is ignored and a fresh token is
+    obtained via get_access_token() through the proxy using API key + secret.
     """
     global groww
-    if not groww:
-        _get_token()
     
     # Verify egress IP before any Groww API call
     _ensure_egress_verified()
     
-    # Enable proxy for this call
+    # Enable proxy BEFORE getting the token, so Groww binds the token
+    # to the whitelisted IPv6 address rather than the local ISP IP
     proxy_enabled = _enable_proxy()
     
     try:
+        if not groww:
+            if proxy_enabled and GROWW_API_KEY and GROWW_SECRET_KEY:
+                # Obtain a fresh token through the proxy using API key + secret.
+                # Ignore pre-generated GROWW_API_TOKEN since it was bound to
+                # the local ISP IP and will be rejected through the proxy.
+                _token = GrowwAPI.get_access_token(
+                    api_key=GROWW_API_KEY,
+                    secret=GROWW_SECRET_KEY,
+                )
+                groww = GrowwAPI(_token)
+            else:
+                _get_token()
+        
         return func(*args, **kwargs)
     except GrowwAPIException as e:
         # Add context to help debug Groww server-side authorization issues
@@ -386,12 +400,68 @@ def get_orders():
     return _proxy_call(_call)
 
 
+# Yahoo Finance price cache: symbol -> (price, timestamp)
+_yahoo_price_cache = {}
+_YAHOO_CACHE_TTL = 60  # seconds
+
+_YAHOO_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Accept": "application/json",
+}
+
+
+def _yahoo_ltp(symbol):
+    """Fetch LTP from Yahoo Finance as a fallback when Groww quote endpoint is blocked.
+    
+    Retries with backoff on rate-limit (429) errors and caches results to avoid
+    repeated requests for the same symbol.
+    """
+    sym = str(symbol or "").strip().upper()
+    if sym.endswith((".BSE", ".BO")):
+        raise ValueError("Groww LTP lookup supports NSE symbols only: %s" % sym)
+    for suffix in (".NSE", ".NS"):
+        if sym.endswith(suffix):
+            sym = sym[:-len(suffix)]
+            break
+
+    # Return cached price if still fresh
+    now = time.time()
+    cached = _yahoo_price_cache.get(sym)
+    if cached and (now - cached[1]) < _YAHOO_CACHE_TTL:
+        return cached[0]
+
+    url = "https://query1.finance.yahoo.com/v8/finance/chart/%s.NS" % sym
+    last_error = None
+    for attempt in range(4):
+        try:
+            resp = requests.get(url, headers=_YAHOO_HEADERS, timeout=10)
+            resp.raise_for_status()
+            data = resp.json()
+            result = data["chart"]["result"][0]
+            price = result["meta"]["regularMarketPrice"]
+            if not math.isfinite(price) or price <= 0:
+                raise ValueError("Yahoo Finance returned an invalid price: %r" % (price,))
+            _yahoo_price_cache[sym] = (price, now)
+            return price
+        except requests.HTTPError as e:
+            if e.response.status_code == 429:
+                last_error = e
+                time.sleep(2 ** attempt)  # 1s, 2s, 4s, 8s backoff
+                continue
+            raise
+        except Exception as e:
+            last_error = e
+            break
+    raise ValueError("Yahoo Finance LTP lookup failed for %s: %s" % (symbol, last_error))
+
+
 def get_ltp(symbol):
     """Fetch and validate the current NSE cash-segment last traded price.
     
-    Routes through SOCKS5 proxy when GROWW.PROXY.ENABLED is true.
-    Groww enforces IP whitelisting on all endpoints, so market data calls
-    must also exit from the whitelisted static IPv6 address.
+    Tries Groww quote through SOCKS5 proxy first. If Groww's quote endpoint
+    blocks the request (IP whitelisting per-endpoint), falls back to Yahoo
+    Finance which is consistent with the scanner's price source.
     """
     def _call(sym=symbol):
         sym = str(sym or "").strip().upper()
@@ -401,8 +471,8 @@ def get_ltp(symbol):
             if sym.endswith(suffix):
                 sym = sym[:-len(suffix)]
                 break
-        quote = groww.get_quote(exchange=EXCHANGE_NSE, segment=SEGMENT_CASH, trading_symbol=sym)
         try:
+            quote = groww.get_quote(exchange=EXCHANGE_NSE, segment=SEGMENT_CASH, trading_symbol=sym)
             price = float(quote["last_price"])
         except (TypeError, KeyError, ValueError):
             raise ValueError("Groww quote response has no valid last_price: %r" % (quote,))
@@ -410,7 +480,11 @@ def get_ltp(symbol):
             raise ValueError("Groww returned an invalid last_price: %r" % (quote,))
         return price
     
-    return _proxy_call(_call)
+    try:
+        return _proxy_call(_call)
+    except GrowwAPIException:
+        # Groww quote endpoint blocks this IP - fall back to Yahoo Finance
+        return _yahoo_ltp(symbol)
 
 
 def get_positions():
@@ -431,6 +505,18 @@ def get_holdings():
     """
     def _call():
         return groww.get_holdings_for_user()
+    
+    return _proxy_call(_call)
+
+
+def get_available_margin():
+    """Get available margin details from Groww.
+    
+    Routes through SOCKS5 proxy when GROWW.PROXY.ENABLED is true.
+    Returns the margin details dict, or None if unavailable.
+    """
+    def _call():
+        return groww.get_available_margin_details()
     
     return _proxy_call(_call)
 

@@ -282,9 +282,12 @@ def fetch_balance():
             source = "megabull"
         else:
             gw = load_connector("groww")
-            margin = gw.groww.get_available_margin_details()
-            equity_margin = margin.get("equity_margin_details", {})
-            available_cash = equity_margin.get("cnc_balance_available", 0)
+            margin = gw.get_available_margin()
+            if margin:
+                equity_margin = margin.get("equity_margin_details", {})
+                available_cash = equity_margin.get("cnc_balance_available", 0)
+            else:
+                available_cash = 0
             source = "groww"
 
         portfolio = {
