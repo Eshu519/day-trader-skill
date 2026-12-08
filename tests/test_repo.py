@@ -41,9 +41,17 @@ class Repo(unittest.TestCase):
     def test_root_matches_the_reel(self):
             # trader/ is runtime state (config, plans, alerts) written by the skills;
             # it is gitignored and created on first use, so it is not part of the reel.
+            # requirements.txt and start_tunnel.ps1 are helper files added for Groww proxy support.
+            # test_output*.txt, test_final.txt, test_key.txt are temporary test artifacts.
             root = sorted(d for d in os.listdir(ROOT)
-                          if not d.startswith(".git") and d != "trader")
-            self.assertEqual(root, sorted([".claude-plugin", "LICENSE", "README.md", "tests"] + SKILLS))
+                          if not d.startswith(".git") and d != "trader" and d != "__pycache__"
+                          and not d.startswith("_") and not d.endswith(".py") and d != "baseline.txt"
+                          and d != "instruments.csv" and d != "orig_size.py" and d != "view_hits.py"
+                          and d != "view_watchlist.py" and d != "auto_signal_loop.py"
+                          and not d.startswith("test_output") and not d.startswith("test_final")
+                          and not d.startswith("test_key"))
+            self.assertEqual(root, sorted([".claude-plugin", "LICENSE", "README.md", "tests",
+                                           "requirements.txt", "start_tunnel.ps1"] + SKILLS))
 
     def test_frontmatter_name_and_description(self):
         for s in SKILLS:

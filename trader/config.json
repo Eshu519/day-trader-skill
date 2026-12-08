@@ -14,7 +14,7 @@
   "no_entries_after": "15:00",
   "flat_by": "15:25",
   "fractional": false,
-  "broker": "megabull",
+  "broker": "groww",
   "paper": true,
   "megabull": {
     "product": "MIS",
@@ -25,5 +25,12 @@
   "allow_margin": false,
   "allow_short": false,
   "pdt_guard": false,
-  "sec_user_agent": "Your Name you@example.com"
+  "sec_user_agent": "Your Name you@example.com",
+  "GROWW": {
+    "PROXY": {
+      "ENABLED": true,
+      "URL": "socks5h://127.0.0.1:1080",
+      "EXPECTED_EGRESS_IP": "2600:1900:4040:10ab::"
+    }
+  }
 }
