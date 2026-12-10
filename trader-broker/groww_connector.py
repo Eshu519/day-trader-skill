@@ -55,6 +55,7 @@ _proxied_session = None
 _original_requests_post = None
 _original_requests_get = None
 _original_requests_put = None
+_proxy_depth = 0  # Reentrancy counter for nested _enable_proxy/_disable_proxy calls
 _egress_verified_at = 0
 _EGRESS_VERIFY_TTL = 300  # 5 minutes
 
@@ -90,12 +91,22 @@ def _create_proxied_session(proxy_url):
     return session
 
 def _enable_proxy():
-    """Monkey-patch requests.post/get/put to use the proxied session."""
-    global _proxied_session, _original_requests_post, _original_requests_get, _original_requests_put
+    """Monkey-patch requests.post/get/put to use the proxied session.
+    
+    Reentrant-safe: nested calls increment depth and only the outermost
+    call actually patches/restores requests functions.
+    """
+    global _proxied_session, _original_requests_post, _original_requests_get, _original_requests_put, _proxy_depth
     
     proxy_url = _get_proxy_url()
     if not proxy_url:
         return False
+    
+    _proxy_depth += 1
+    
+    # Only patch on the outermost call
+    if _proxy_depth > 1:
+        return True
     
     _proxied_session = _create_proxied_session(proxy_url)
     
@@ -112,8 +123,18 @@ def _enable_proxy():
     return True
 
 def _disable_proxy():
-    """Restore original requests functions."""
-    global _proxied_session, _original_requests_post, _original_requests_get, _original_requests_put
+    """Restore original requests functions.
+    
+    Reentrant-safe: only the outermost call actually restores requests functions.
+    """
+    global _proxied_session, _original_requests_post, _original_requests_get, _original_requests_put, _proxy_depth
+    
+    if _proxy_depth > 0:
+        _proxy_depth -= 1
+    
+    # Only restore on the outermost call
+    if _proxy_depth > 0:
+        return
     
     if _original_requests_post is not None:
         requests.post = _original_requests_post
@@ -378,13 +399,89 @@ def cancel_order(groww_order_id, segment=SEGMENT_CASH):
     return _proxy_call(_call)
 
 
-def get_order_status(order_id):
+def place_stop_loss(symbol, qty, stop_price, product=SEGMENT_CASH):
+    """Place a sell trigger order for stop-loss via Groww API.
+    
+    Routes through SOCKS5 proxy when GROWW.PROXY.ENABLED is true.
+    
+    Args:
+        symbol: Trading symbol (e.g. "CANBK.NS")
+        qty: Quantity to sell
+        stop_price: Trigger price for the stop-loss
+        product: Product type (default: CNC)
+    """
+    def _call():
+        sym = str(symbol or "").strip().upper()
+        for suffix in (".NSE", ".NS"):
+            if sym.endswith(suffix):
+                sym = sym[:-len(suffix)]
+                break
+        
+        response = groww.place_order(
+            trading_symbol=sym,
+            quantity=int(qty),
+            validity=VALIDITY_DAY,
+            exchange=EXCHANGE_NSE,
+            segment=SEGMENT_CASH,
+            product=product,
+            order_type=ORDER_TYPE_LIMIT,
+            transaction_type=TRANSACTION_TYPE_SELL,
+            price=float(stop_price),
+            trigger_price=float(stop_price),
+        )
+        
+        return response
+    
+    return _proxy_call(_call)
+
+
+def place_take_profit(symbol, qty, target_price, product=SEGMENT_CASH):
+    """Place a sell trigger order for take-profit via Groww API.
+    
+    Routes through SOCKS5 proxy when GROWW.PROXY.ENABLED is true.
+    
+    Args:
+        symbol: Trading symbol (e.g. "CANBK.NS")
+        qty: Quantity to sell
+        target_price: Trigger price for the take-profit
+        product: Product type (default: CNC)
+    """
+    def _call():
+        sym = str(symbol or "").strip().upper()
+        for suffix in (".NSE", ".NS"):
+            if sym.endswith(suffix):
+                sym = sym[:-len(suffix)]
+                break
+        
+        response = groww.place_order(
+            trading_symbol=sym,
+            quantity=int(qty),
+            validity=VALIDITY_DAY,
+            exchange=EXCHANGE_NSE,
+            segment=SEGMENT_CASH,
+            product=product,
+            order_type=ORDER_TYPE_LIMIT,
+            transaction_type=TRANSACTION_TYPE_SELL,
+            price=float(target_price),
+            trigger_price=float(target_price),
+        )
+        
+        return response
+    
+    return _proxy_call(_call)
+
+
+def get_order_status(order_id, segment=SEGMENT_CASH):
     """Get order status by order ID.
     
     Routes through SOCKS5 proxy when GROWW.PROXY.ENABLED is true.
+    
+    Args:
+        order_id: The Groww order ID
+        segment: Order segment (default: CASH)
     """
     def _call():
-        return groww.get_order_status(order_id)
+        return groww.get_order_status(segment=segment, groww_order_id=order_id)
     
     return _proxy_call(_call)
 
@@ -396,6 +493,85 @@ def get_orders():
     """
     def _call():
         return groww.get_order_list(segment=SEGMENT_CASH)
+    
+    return _proxy_call(_call)
+
+
+def place_order_with_stops(ticket_json, stop_price, target_price, delay_seconds=10):
+    """Place a buy order and automatically add stop-loss and take-profit trigger orders.
+    
+    Routes through SOCKS5 proxy when GROWW.PROXY.ENABLED is true.
+    
+    Places a buy order, waits for it to fill, then places two sell trigger orders:
+    one for stop-loss and one for take-profit, both with the same quantity.
+    
+    Args:
+        ticket_json: Order ticket dict (same format as place_order)
+        stop_price: Stop-loss trigger price
+        target_price: Take-profit trigger price
+        delay_seconds: Seconds to wait after entry order fills before placing
+                       stop/target orders (default: 10)
+    
+    Returns:
+        dict with keys: 'entry', 'stop_loss', 'take_profit' (each is the API response)
+    
+    Raises:
+        ValueError: If entry order doesn't fill within reasonable time
+        GrowwAPIException: If any API call fails
+    """
+    def _call():
+        # Step 1: Place the entry buy order
+        entry_response = place_order(ticket_json)
+        
+        # Extract order ID from response
+        order_id = None
+        if isinstance(entry_response, dict):
+            order_id = (entry_response.get("order_id") or 
+                       entry_response.get("groww_order_id") or
+                       entry_response.get("orderId"))
+        
+        if not order_id:
+            raise ValueError("Could not extract order ID from entry response: %r" % (entry_response,))
+        
+        # Step 2: Wait for the entry order to fill
+        import time as _time
+        max_wait = 60  # seconds
+        waited = 0
+        poll_interval = 3
+        
+        while waited < max_wait:
+            status_resp = get_order_status(order_id)
+            status = str(status_resp.get("status", status_resp.get("order_status", ""))).upper()
+            
+            if status in ("COMPLETE", "COMPLETED", "FILLED", "TRADED", "EXECUTED"):
+                break
+            elif status in ("CANCELLED", "CANCELED", "REJECTED", "EXPIRED", "FAILED"):
+                raise ValueError("Entry order %s was %s: %r" % (order_id, status, status_resp))
+            
+            _time.sleep(poll_interval)
+            waited += poll_interval
+        
+        if waited >= max_wait:
+            raise ValueError("Entry order %s did not fill within %d seconds" % (order_id, max_wait))
+        
+        # Step 3: Wait additional delay before placing stop/target orders
+        _time.sleep(delay_seconds)
+        
+        # Step 4: Extract quantity and symbol from ticket
+        symbol = str(ticket_json.get("symbol", "")).replace(".NS", "")
+        qty = int(ticket_json.get("qty", 0))
+        
+        # Step 5: Place stop-loss sell trigger order
+        stop_response = place_stop_loss(symbol, qty, stop_price)
+        
+        # Step 6: Place take-profit sell trigger order
+        target_response = place_take_profit(symbol, qty, target_price)
+        
+        return {
+            "entry": entry_response,
+            "stop_loss": stop_response,
+            "take_profit": target_response,
+        }
     
     return _proxy_call(_call)
 
