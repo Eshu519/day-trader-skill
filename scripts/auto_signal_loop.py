@@ -8,7 +8,7 @@ import math
 sys.path.insert(0, os.path.dirname(__file__))
 
 INTERVAL = 600  # 10 min
-SKILL_DIR = os.path.dirname(os.path.abspath(__file__))
+SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PYTHON = sys.executable
 
 
@@ -364,7 +364,13 @@ def place_order():
     }
     try:
         gw = load_connector("groww")
-        result = gw.place_order(ticket)
+        # Place entry order with stop-loss and take-profit trigger orders
+        result = gw.place_order_with_stops(
+            ticket_json=ticket,
+            stop_price=float(order.get('stop_price', 0)) if order.get('stop_price') else float(order.get('limit_price', 0)) * 0.99,
+            target_price=float(order.get('target_price', 0)) if order.get('target_price') else float(order.get('limit_price', 0)) * 1.01,
+            delay_seconds=10,
+        )
         return True, json.dumps(result, indent=2)
     except Exception as e:
         return False, f"Groww order failed: {type(e).__name__}: {e}"
@@ -480,12 +486,59 @@ def main():
                 print(f"{broker} order placed: {order_out}")
                 try:
                     order_result = json.loads(order_out)
-                    broker_id = order_result.get("groww_order_id") or order_result.get("id") or ""
+                    # place_order_with_stops returns dict with entry/stop_loss/take_profit
+                    entry_result = order_result.get("entry", order_result)
+                    broker_id = (entry_result.get("groww_order_id") or
+                                 entry_result.get("order_id") or
+                                 entry_result.get("id") or "")
+                    stop_result = order_result.get("stop_loss", {})
+                    target_result = order_result.get("take_profit", {})
+                    stop_id = stop_result.get("groww_order_id") or stop_result.get("order_id") or ""
+                    target_id = target_result.get("groww_order_id") or target_result.get("order_id") or ""
+                    broker_id = broker_id or stop_id or target_id
                 except Exception:
                     broker_id = ""
                 record_ok, record_out = record_broker_result(True, broker_id)
                 if record_ok:
                     print("Order recorded in broker log")
+
+                # Update plan.json with all three orders (entry, stop_loss, take_profit)
+                try:
+                    plan_path = os.path.join(SKILL_DIR, "trader", "plan.json")
+                    plan_data = {}
+                    if os.path.exists(plan_path):
+                        with open(plan_path, "r") as f:
+                            plan_data = json.load(f)
+                    plan_data["orders"] = [
+                        {
+                            "symbol": ticket.get("symbol"),
+                            "side": "BUY",
+                            "qty": int(float(ticket.get("qty", 0))),
+                            "price": float(ticket.get("price", 0)),
+                            "order_id": entry_result.get("groww_order_id") or entry_result.get("order_id") or "",
+                            "type": "ENTRY",
+                        },
+                        {
+                            "symbol": ticket.get("symbol"),
+                            "side": "SELL",
+                            "qty": int(float(ticket.get("qty", 0))),
+                            "price": float(stop_price),
+                            "order_id": stop_result.get("groww_order_id") or stop_result.get("order_id") or "",
+                            "type": "STOP_LOSS",
+                        },
+                        {
+                            "symbol": ticket.get("symbol"),
+                            "side": "SELL",
+                            "qty": int(float(ticket.get("qty", 0))),
+                            "price": float(target_price),
+                            "order_id": target_result.get("groww_order_id") or target_result.get("order_id") or "",
+                            "type": "TAKE_PROFIT",
+                        },
+                    ]
+                    with open(plan_path, "w") as f:
+                        json.dump(plan_data, f, indent=2)
+                except Exception as e:
+                    print(f"Warning: Could not update plan.json: {e}")
             else:
                 print(f"{broker} order failed: {order_out}")
                 record_broker_result(False, "")

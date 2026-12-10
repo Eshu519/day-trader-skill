@@ -47,11 +47,11 @@ class Repo(unittest.TestCase):
                           if not d.startswith(".git") and d != "trader" and d != "__pycache__"
                           and not d.startswith("_") and not d.endswith(".py") and d != "baseline.txt"
                           and d != "instruments.csv" and d != "orig_size.py" and d != "view_hits.py"
-                          and d != "view_watchlist.py" and d != "auto_signal_loop.py"
+                          and d != "view_watchlist.py"
                           and not d.startswith("test_output") and not d.startswith("test_final")
                           and not d.startswith("test_key"))
-            self.assertEqual(root, sorted([".claude-plugin", "LICENSE", "README.md", "tests",
-                                           "requirements.txt", "start_tunnel.ps1"] + SKILLS))
+            self.assertEqual(root, sorted([".claude-plugin", "LICENSE", "README.md", "scripts",
+                                           "tests", "requirements.txt"] + SKILLS))
 
     def test_frontmatter_name_and_description(self):
         for s in SKILLS:

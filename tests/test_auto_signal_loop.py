@@ -8,7 +8,7 @@ from unittest.mock import patch, mock_open
 
 from _load import load
 
-auto_loop = load("", "auto_signal_loop")
+auto_loop = load("scripts", "auto_signal_loop")
 
 
 class ActiveOrderGuard(unittest.TestCase):
