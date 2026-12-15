@@ -16,45 +16,62 @@ MARKET_OPEN = "09:15"
 MARKET_CLOSE = "15:30"
 ENTRY_START = "09:35"
 ENTRY_END = "14:30"
-MAX_DAILY_ENTRIES = 3  # configurable daily cap on new entries
+SQUARE_OFF = "15:10"
 TRADED_TODAY_PATH = os.path.join("trader", "state", "traded_today.json")
 
+# Load NSE holidays from trader-alerts for strict session gating.
+try:
+    sys.path.insert(0, os.path.join(SKILL_DIR, "trader-alerts"))
+    from alerts import NSE_HOLIDAYS  # noqa: E402
+except Exception:
+    NSE_HOLIDAYS = {}
 
-def ist_now():
-    """Current wall-clock time in Asia/Kolkata (IST)."""
+
+def current_ist_datetime():
+    """Current wall-clock datetime in Asia/Kolkata (IST), naive."""
     try:
         from zoneinfo import ZoneInfo
-        return datetime.datetime.now(ZoneInfo("Asia/Kolkata"))
+        return datetime.datetime.now(ZoneInfo("Asia/Kolkata")).replace(tzinfo=None)
     except ImportError:
         # Fallback: fixed UTC+5:30 offset (IST has no DST)
         return (datetime.datetime.now(datetime.timezone.utc)
-                + datetime.timedelta(hours=5, minutes=30))
+                + datetime.timedelta(hours=5, minutes=30)).replace(tzinfo=None)
 
 
 def ist_date_str(ist_time=None):
     """Return IST date as YYYY-MM-DD."""
-    return (ist_time or ist_now()).strftime("%Y-%m-%d")
+    return (ist_time or current_ist_datetime()).strftime("%Y-%m-%d")
 
 
 def _ist_time(ist_time, hour, minute):
     """Build an IST time at hour:minute on the same day as ist_time."""
-    base = ist_time or ist_now()
+    base = ist_time or current_ist_datetime()
     return base.replace(hour=hour, minute=minute, second=0, microsecond=0)
 
 
-def is_market_hours(ist_time=None):
-    """True if within NSE regular hours (09:15-15:30 IST, Mon-Fri)."""
-    t = ist_time or ist_now()
+def is_trading_day(ist_time=None):
+    """True if the IST date is a weekday and not an NSE holiday."""
+    t = ist_time or current_ist_datetime()
     if t.weekday() >= 5:  # Saturday=5, Sunday=6
+        return False
+    return t.strftime("%Y-%m-%d") not in NSE_HOLIDAYS
+
+
+def is_market_hours(ist_time=None):
+    """True if within NSE regular session (09:15-15:30 IST, Mon-Fri, non-holiday)."""
+    t = ist_time or current_ist_datetime()
+    if not is_trading_day(t):
         return False
     open_t = _ist_time(t, 9, 15)
     close_t = _ist_time(t, 15, 30)
     return open_t <= t <= close_t
 
 
-def is_entry_window(ist_time=None):
-    """True if within the new-entry window (09:35-14:30 IST)."""
-    t = ist_time or ist_now()
+def is_entry_window_open(ist_time=None):
+    """True if within the new-entry window (09:35-14:30 IST, trading day only)."""
+    t = ist_time or current_ist_datetime()
+    if not is_trading_day(t):
+        return False
     start_t = _ist_time(t, 9, 35)
     end_t = _ist_time(t, 14, 30)
     return start_t <= t <= end_t
@@ -306,14 +323,33 @@ def pick_best_hit(hits):
     ranked = rank_hits(hits)
     return ranked[0] if ranked else None
 
+def _max_daily_entries():
+    """Read max_trades_per_day from trader/config.json (default 3)."""
+    try:
+        with open("trader/config.json", "r") as f:
+            return int(json.load(f).get("max_trades_per_day", 3))
+    except Exception:
+        return 3
+
+
 def select_signal(hits, broker, top_n=3):
     """Walk the top-N ranked hits and return the first whose instrument has no
-    active order/position. Returns (candidate, skipped). candidate is None when
-    every top-N signal is unavailable."""
+    active order/position and has not been traded today. Returns (candidate,
+    skipped). candidate is None when every top-N signal is unavailable or the
+    daily entry cap is reached."""
     ranked = rank_hits(hits)
     skipped = []
+    traded_today = load_traded_today()
+    max_entries = _max_daily_entries()
+    if len(traded_today) >= max_entries:
+        skipped.append({"symbol": None, "reason": "daily entry cap (%d) reached" % max_entries})
+        return None, skipped
     for candidate in ranked[:top_n]:
         symbol = candidate["symbol"]
+        if is_symbol_traded_today(symbol):
+            print("Skipping %s: already traded today (same-day cooldown)." % symbol)
+            skipped.append({"symbol": symbol, "reason": "same-day cooldown"})
+            continue
         try:
             active, reason = has_in_progress_order(symbol, broker)
         except Exception as e:
@@ -372,9 +408,10 @@ def fetch_balance():
             margin = gw.get_available_margin()
             if margin:
                 equity_margin = margin.get("equity_margin_details", {})
-                # Intraday (MIS) available equity margin; fall back to CNC if the
-                # field name differs in groww_connector.py.
+                # Intraday (MIS) available equity margin; fall back through known
+                # field names if the connector uses a different one.
                 available_cash = (equity_margin.get("mis_balance_available")
+                                  or equity_margin.get("net_cash_available")
                                   or equity_margin.get("cnc_balance_available")
                                   or 0)
             else:
@@ -453,14 +490,15 @@ def place_order():
             recorded_ticket["price"] = (result_data.get("price")
                                         or ticket.get("limit_price")
                                         or 0)
-            return True, {
+            execution_meta = {
                 "ticket": recorded_ticket,
                 "stop_price": stop_price,
                 "target_price": target_price,
                 "raw_result": result,
             }
+            return True, "MegaBull order placed", execution_meta
         except Exception as e:
-            return False, f"MegaBull order failed: {type(e).__name__}: {e}"
+            return False, f"MegaBull order failed: {type(e).__name__}: {e}", {}
 
     ticket = {
         'symbol': order.get('symbol'),
@@ -484,9 +522,9 @@ def place_order():
         except (TypeError, ValueError):
             target_price = 0.0
         if stop_price <= 0:
-            return False, "Aborting Groww order: stop_price must be > 0 (got %r)" % stop_price
+            return False, "Aborting Groww order: stop_price must be > 0 (got %r)" % stop_price, {}
         if target_price <= 0:
-            return False, "Aborting Groww order: target_price must be > 0 (got %r)" % target_price
+            return False, "Aborting Groww order: target_price must be > 0 (got %r)" % target_price, {}
         # Place entry order with stop-loss and take-profit trigger orders
         result = gw.place_order_with_stops(
             ticket_json=ticket,
@@ -494,14 +532,15 @@ def place_order():
             target_price=target_price,
             delay_seconds=10,
         )
-        return True, {
+        execution_meta = {
             "ticket": ticket,
             "stop_price": stop_price,
             "target_price": target_price,
             "raw_result": result,
         }
+        return True, "Groww order placed", execution_meta
     except Exception as e:
-        return False, f"Groww order failed: {type(e).__name__}: {e}"
+        return False, f"Groww order failed: {type(e).__name__}: {e}", {}
 
 def record_broker_result(success, broker_id, filled_qty=0, filled_price=0):
     """Record order result via ticket.py."""
@@ -521,10 +560,10 @@ def main():
         print(f"\n=== Auto-signal loop: {time.strftime('%Y-%m-%d %H:%M')} ===")
 
         # IST market-hours & entry-window gate: skip scans and broker APIs
-        # outside NSE regular hours (09:15-15:30 IST, Mon-Fri).
-        now_ist = ist_now()
+        # outside NSE regular session (09:15-15:30 IST, Mon-Fri, non-holiday).
+        now_ist = current_ist_datetime()
         if not is_market_hours(now_ist):
-            print("Outside NSE market hours (09:15-15:30 IST, Mon-Fri); sleeping.")
+            print("Outside NSE market session (09:15-15:30 IST, Mon-Fri, non-holiday); sleeping.")
             time.sleep(INTERVAL)
             continue
 
@@ -616,44 +655,15 @@ def main():
                 time.sleep(INTERVAL)
                 continue
 
-            # Entry-window gate: only place new entries between 09:35 and 14:30 IST.
-            if not is_entry_window(now_ist):
-                print("Outside entry window (09:35-14:30 IST); skipping new entry this cycle.")
-                time.sleep(INTERVAL)
-                continue
-
-            # Same-day symbol cooldown: block re-entering a symbol already traded today.
-            if is_symbol_traded_today(symbol):
-                print("Skipping %s: already traded today (same-day cooldown)." % symbol)
-                time.sleep(INTERVAL)
-                continue
-
-            # Daily trade cap: cap total new entries per day.
-            traded_today = load_traded_today()
-            if len(traded_today) >= MAX_DAILY_ENTRIES:
-                print("Daily entry cap (%d) reached; skipping new entry this cycle." % MAX_DAILY_ENTRIES)
-                time.sleep(INTERVAL)
-                continue
-
             print(f"Placing order via {broker}...")
-            order_ok, order_out = place_order()
+            order_ok, order_msg, execution_meta = place_order()
             if order_ok:
-                print(f"{broker} order placed: {order_out}")
+                print(f"{broker} order placed: {order_msg}")
 
-                # Both broker paths return the same structured result shape.
-                if isinstance(order_out, dict):
-                    ticket = order_out.get("ticket", {})
-                    stop_price = order_out.get("stop_price")
-                    target_price = order_out.get("target_price")
-                    order_result = order_out.get("raw_result", order_out)
-                else:
-                    try:
-                        order_result = json.loads(order_out)
-                    except Exception:
-                        order_result = {}
-                    ticket = {}
-                    stop_price = None
-                    target_price = None
+                ticket = execution_meta.get("ticket", {})
+                stop_price = execution_meta.get("stop_price")
+                target_price = execution_meta.get("target_price")
+                order_result = execution_meta.get("raw_result", {})
 
                 # place_order_with_stops returns dict with entry/stop_loss/take_profit
                 entry_result = order_result.get("entry", order_result) if isinstance(order_result, dict) else {}

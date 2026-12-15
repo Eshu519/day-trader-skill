@@ -215,47 +215,52 @@ class ActiveOrderGuard(unittest.TestCase):
 class ISTGateTests(unittest.TestCase):
     """Tests for IST market-hours and entry-window gating."""
 
-    def _ist(self, hour, minute, weekday=0):
-        """Build an IST datetime (weekday 0=Mon ... 6=Sun)."""
-        return datetime.datetime(2026, 12, 14, hour, minute, tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=30))).replace(
-            tzinfo=None)  # naive; ist_now() fallback returns naive UTC+5:30
+    def _ist(self, hour, minute):
+        """Build a naive IST datetime (2026-12-14 is a Monday, non-holiday)."""
+        return datetime.datetime(2026, 12, 14, hour, minute)
 
     def test_is_market_hours_weekday_within_range(self):
-        t = self._ist(10, 0, weekday=0)
-        with patch.object(auto_loop, "ist_now", return_value=t):
+        t = self._ist(10, 0)
+        with patch.object(auto_loop, "current_ist_datetime", return_value=t):
             self.assertTrue(auto_loop.is_market_hours(t))
 
     def test_is_market_hours_before_open(self):
-        t = self._ist(9, 10, weekday=0)
-        with patch.object(auto_loop, "ist_now", return_value=t):
+        t = self._ist(9, 10)
+        with patch.object(auto_loop, "current_ist_datetime", return_value=t):
             self.assertFalse(auto_loop.is_market_hours(t))
 
     def test_is_market_hours_after_close(self):
-        t = self._ist(15, 35, weekday=0)
-        with patch.object(auto_loop, "ist_now", return_value=t):
+        t = self._ist(15, 35)
+        with patch.object(auto_loop, "current_ist_datetime", return_value=t):
             self.assertFalse(auto_loop.is_market_hours(t))
 
     def test_is_market_hours_weekend(self):
         # 2026-12-12 is a Saturday
-        t = datetime.datetime(2026, 12, 12, 10, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=30))).replace(
-            tzinfo=None)
-        with patch.object(auto_loop, "ist_now", return_value=t):
+        t = datetime.datetime(2026, 12, 12, 10, 0)
+        with patch.object(auto_loop, "current_ist_datetime", return_value=t):
+            self.assertFalse(auto_loop.is_market_hours(t))
+
+    def test_is_market_hours_nse_holiday(self):
+        # 2026-10-02 is Gandhi Jayanti (NSE holiday, a Friday)
+        t = datetime.datetime(2026, 10, 2, 10, 0)
+        with patch.object(auto_loop, "current_ist_datetime", return_value=t), \
+             patch.object(auto_loop, "NSE_HOLIDAYS", {"2026-10-02": "Mahatma Gandhi Jayanti"}):
             self.assertFalse(auto_loop.is_market_hours(t))
 
     def test_is_entry_window_within_range(self):
-        t = self._ist(10, 0, weekday=0)
-        with patch.object(auto_loop, "ist_now", return_value=t):
-            self.assertTrue(auto_loop.is_entry_window(t))
+        t = self._ist(10, 0)
+        with patch.object(auto_loop, "current_ist_datetime", return_value=t):
+            self.assertTrue(auto_loop.is_entry_window_open(t))
 
     def test_is_entry_window_before_0935(self):
-        t = self._ist(9, 30, weekday=0)
-        with patch.object(auto_loop, "ist_now", return_value=t):
-            self.assertFalse(auto_loop.is_entry_window(t))
+        t = self._ist(9, 30)
+        with patch.object(auto_loop, "current_ist_datetime", return_value=t):
+            self.assertFalse(auto_loop.is_entry_window_open(t))
 
     def test_is_entry_window_after_1430(self):
-        t = self._ist(14, 35, weekday=0)
-        with patch.object(auto_loop, "ist_now", return_value=t):
-            self.assertFalse(auto_loop.is_entry_window(t))
+        t = self._ist(14, 35)
+        with patch.object(auto_loop, "current_ist_datetime", return_value=t):
+            self.assertFalse(auto_loop.is_entry_window_open(t))
 
 
 class SchemaExtractionTests(unittest.TestCase):
@@ -291,11 +296,13 @@ class SchemaExtractionTests(unittest.TestCase):
         with patch.object(auto_loop, "current_broker", return_value="groww"), \
              patch.object(auto_loop, "load_connector", return_value=gw), \
              patch("builtins.open", mock_open(read_data=json.dumps({"orders": [order]}))):
-            ok, out = auto_loop.place_order()
+            ok, msg, meta = auto_loop.place_order()
         self.assertTrue(ok)
-        self.assertEqual(out["stop_price"], 201.37)
-        self.assertEqual(out["target_price"], 205.43)
-        self.assertEqual(out["ticket"]["product"], "MIS")
+        self.assertEqual(meta["stop_price"], 201.37)
+        self.assertEqual(meta["target_price"], 205.43)
+        self.assertEqual(meta["ticket"]["product"], "MIS")
+        self.assertIn("ticket", meta)
+        self.assertIn("raw_result", meta)
 
     def test_place_order_falls_back_to_plan_stop_and_target(self):
         order = self._make_order(stop_loss_stop_price=None, take_profit_limit_price=None,
@@ -304,10 +311,10 @@ class SchemaExtractionTests(unittest.TestCase):
         with patch.object(auto_loop, "current_broker", return_value="groww"), \
              patch.object(auto_loop, "load_connector", return_value=gw), \
              patch("builtins.open", mock_open(read_data=json.dumps({"orders": [order]}))):
-            ok, out = auto_loop.place_order()
+            ok, msg, meta = auto_loop.place_order()
         self.assertTrue(ok)
-        self.assertEqual(out["stop_price"], 201.37)
-        self.assertEqual(out["target_price"], 205.43)
+        self.assertEqual(meta["stop_price"], 201.37)
+        self.assertEqual(meta["target_price"], 205.43)
 
     def test_place_order_aborts_when_stop_price_missing_or_zero(self):
         order = self._make_order(stop_loss_stop_price=0, take_profit_limit_price=205.43)
@@ -315,9 +322,10 @@ class SchemaExtractionTests(unittest.TestCase):
         with patch.object(auto_loop, "current_broker", return_value="groww"), \
              patch.object(auto_loop, "load_connector", return_value=gw), \
              patch("builtins.open", mock_open(read_data=json.dumps({"orders": [order]}))):
-            ok, out = auto_loop.place_order()
+            ok, msg, meta = auto_loop.place_order()
         self.assertFalse(ok)
-        self.assertIn("stop_price", out.lower())
+        self.assertIn("stop_price", msg.lower())
+        self.assertEqual(meta, {})
 
     def test_place_order_aborts_when_target_price_missing_or_zero(self):
         order = self._make_order(stop_loss_stop_price=201.37, take_profit_limit_price=0)
@@ -325,23 +333,24 @@ class SchemaExtractionTests(unittest.TestCase):
         with patch.object(auto_loop, "current_broker", return_value="groww"), \
              patch.object(auto_loop, "load_connector", return_value=gw), \
              patch("builtins.open", mock_open(read_data=json.dumps({"orders": [order]}))):
-            ok, out = auto_loop.place_order()
+            ok, msg, meta = auto_loop.place_order()
         self.assertFalse(ok)
-        self.assertIn("target_price", out.lower())
+        self.assertIn("target_price", msg.lower())
+        self.assertEqual(meta, {})
 
-    def test_place_order_returns_structured_dict(self):
+    def test_place_order_returns_execution_meta(self):
         order = self._make_order()
         gw = self._groww_connector()
         with patch.object(auto_loop, "current_broker", return_value="groww"), \
              patch.object(auto_loop, "load_connector", return_value=gw), \
              patch("builtins.open", mock_open(read_data=json.dumps({"orders": [order]}))):
-            ok, out = auto_loop.place_order()
+            ok, msg, meta = auto_loop.place_order()
         self.assertTrue(ok)
-        self.assertIsInstance(out, dict)
-        self.assertIn("ticket", out)
-        self.assertIn("stop_price", out)
-        self.assertIn("target_price", out)
-        self.assertIn("raw_result", out)
+        self.assertIsInstance(meta, dict)
+        self.assertIn("ticket", meta)
+        self.assertIn("stop_price", meta)
+        self.assertIn("target_price", meta)
+        self.assertIn("raw_result", meta)
 
 
 class SameDayCooldownTests(unittest.TestCase):
@@ -380,8 +389,8 @@ class SameDayCooldownTests(unittest.TestCase):
         with patch.object(auto_loop, "TRADED_TODAY_PATH", self.path), \
              patch.object(auto_loop, "ist_date_str", return_value=today):
             traded = auto_loop.load_traded_today()
-            self.assertEqual(len(traded), auto_loop.MAX_DAILY_ENTRIES)
-            self.assertTrue(len(traded) >= auto_loop.MAX_DAILY_ENTRIES)
+            self.assertEqual(len(traded), auto_loop._max_daily_entries())
+            self.assertTrue(len(traded) >= auto_loop._max_daily_entries())
 
 
 class MISProductTests(unittest.TestCase):
@@ -432,7 +441,7 @@ class MISProductTests(unittest.TestCase):
                 )
             })()
             load_connector.return_value = gw
-            ok, out = auto_loop.place_order()
+            ok, out, meta = auto_loop.place_order()
         self.assertTrue(ok)
         self.assertEqual(captured["ticket"]["product"], "MIS")
 
@@ -472,7 +481,7 @@ class MegabullOrderFlowTests(unittest.TestCase):
         with ExitStack() as patches:
             patches.enter_context(patch.object(auto_loop, "SKILL_DIR", temp_dir.name))
             patches.enter_context(patch.object(
-                auto_loop, "ist_now", return_value=datetime.datetime(2026, 12, 15, 9, 46)))
+                auto_loop, "current_ist_datetime", return_value=datetime.datetime(2026, 12, 15, 9, 46)))
             for name, value in (
                 ("is_market_hours", True),
                 ("scan_universe", [hit]),
@@ -486,7 +495,7 @@ class MegabullOrderFlowTests(unittest.TestCase):
                 ("fetch_balance", (True, 458914.0)),
                 ("run_budget", (True, "Budget sized")),
                 ("run_risk", (True, "Risk passed")),
-                ("is_entry_window", True),
+                ("is_entry_window_open", True),
                 ("is_symbol_traded_today", False),
                 ("load_traded_today", []),
                 ("load_connector", connector),
