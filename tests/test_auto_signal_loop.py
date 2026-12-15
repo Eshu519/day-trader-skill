@@ -4,6 +4,8 @@ import os
 import sys
 import tempfile
 import types
+import datetime
+from contextlib import ExitStack
 from unittest.mock import patch, mock_open
 
 from _load import load
@@ -208,6 +210,306 @@ class ActiveOrderGuard(unittest.TestCase):
             active, reason = auto_loop.has_in_progress_order("IDEA.NS", "megabull")
         self.assertTrue(active)
         self.assertEqual(reason, "an open broker position")
+
+
+class ISTGateTests(unittest.TestCase):
+    """Tests for IST market-hours and entry-window gating."""
+
+    def _ist(self, hour, minute, weekday=0):
+        """Build an IST datetime (weekday 0=Mon ... 6=Sun)."""
+        return datetime.datetime(2026, 12, 14, hour, minute, tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=30))).replace(
+            tzinfo=None)  # naive; ist_now() fallback returns naive UTC+5:30
+
+    def test_is_market_hours_weekday_within_range(self):
+        t = self._ist(10, 0, weekday=0)
+        with patch.object(auto_loop, "ist_now", return_value=t):
+            self.assertTrue(auto_loop.is_market_hours(t))
+
+    def test_is_market_hours_before_open(self):
+        t = self._ist(9, 10, weekday=0)
+        with patch.object(auto_loop, "ist_now", return_value=t):
+            self.assertFalse(auto_loop.is_market_hours(t))
+
+    def test_is_market_hours_after_close(self):
+        t = self._ist(15, 35, weekday=0)
+        with patch.object(auto_loop, "ist_now", return_value=t):
+            self.assertFalse(auto_loop.is_market_hours(t))
+
+    def test_is_market_hours_weekend(self):
+        # 2026-12-12 is a Saturday
+        t = datetime.datetime(2026, 12, 12, 10, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=30))).replace(
+            tzinfo=None)
+        with patch.object(auto_loop, "ist_now", return_value=t):
+            self.assertFalse(auto_loop.is_market_hours(t))
+
+    def test_is_entry_window_within_range(self):
+        t = self._ist(10, 0, weekday=0)
+        with patch.object(auto_loop, "ist_now", return_value=t):
+            self.assertTrue(auto_loop.is_entry_window(t))
+
+    def test_is_entry_window_before_0935(self):
+        t = self._ist(9, 30, weekday=0)
+        with patch.object(auto_loop, "ist_now", return_value=t):
+            self.assertFalse(auto_loop.is_entry_window(t))
+
+    def test_is_entry_window_after_1430(self):
+        t = self._ist(14, 35, weekday=0)
+        with patch.object(auto_loop, "ist_now", return_value=t):
+            self.assertFalse(auto_loop.is_entry_window(t))
+
+
+class SchemaExtractionTests(unittest.TestCase):
+    """Tests for stop_price / target_price schema extraction in place_order()."""
+
+    def _make_order(self, **overrides):
+        base = {
+            "symbol": "WIPRO.NS",
+            "qty": "3",
+            "side": "buy",
+            "type": "market",
+            "stop_loss_stop_price": "201.37",
+            "take_profit_limit_price": "205.43",
+        }
+        base.update(overrides)
+        return base
+
+    def _groww_connector(self, groww_side_effect=None):
+        if groww_side_effect is None:
+            groww_side_effect = lambda self, ticket_json, stop_price, target_price, delay_seconds=10: {
+                "entry": {"groww_order_id": "ORD1"},
+                "stop_loss": {"groww_order_id": "ORD2"},
+                "take_profit": {"groww_order_id": "ORD3"},
+            }
+        gw = type("Groww", (), {
+            "place_order_with_stops": lambda self, ticket_json, stop_price, target_price, delay_seconds=10: groww_side_effect(self, ticket_json, stop_price, target_price, delay_seconds)
+        })()
+        return gw
+
+    def test_place_order_uses_stop_loss_stop_price_and_take_profit_limit_price(self):
+        order = self._make_order()
+        gw = self._groww_connector()
+        with patch.object(auto_loop, "current_broker", return_value="groww"), \
+             patch.object(auto_loop, "load_connector", return_value=gw), \
+             patch("builtins.open", mock_open(read_data=json.dumps({"orders": [order]}))):
+            ok, out = auto_loop.place_order()
+        self.assertTrue(ok)
+        self.assertEqual(out["stop_price"], 201.37)
+        self.assertEqual(out["target_price"], 205.43)
+        self.assertEqual(out["ticket"]["product"], "MIS")
+
+    def test_place_order_falls_back_to_plan_stop_and_target(self):
+        order = self._make_order(stop_loss_stop_price=None, take_profit_limit_price=None,
+                                 plan={"stop": 201.37, "target": 205.43})
+        gw = self._groww_connector()
+        with patch.object(auto_loop, "current_broker", return_value="groww"), \
+             patch.object(auto_loop, "load_connector", return_value=gw), \
+             patch("builtins.open", mock_open(read_data=json.dumps({"orders": [order]}))):
+            ok, out = auto_loop.place_order()
+        self.assertTrue(ok)
+        self.assertEqual(out["stop_price"], 201.37)
+        self.assertEqual(out["target_price"], 205.43)
+
+    def test_place_order_aborts_when_stop_price_missing_or_zero(self):
+        order = self._make_order(stop_loss_stop_price=0, take_profit_limit_price=205.43)
+        gw = self._groww_connector()
+        with patch.object(auto_loop, "current_broker", return_value="groww"), \
+             patch.object(auto_loop, "load_connector", return_value=gw), \
+             patch("builtins.open", mock_open(read_data=json.dumps({"orders": [order]}))):
+            ok, out = auto_loop.place_order()
+        self.assertFalse(ok)
+        self.assertIn("stop_price", out.lower())
+
+    def test_place_order_aborts_when_target_price_missing_or_zero(self):
+        order = self._make_order(stop_loss_stop_price=201.37, take_profit_limit_price=0)
+        gw = self._groww_connector()
+        with patch.object(auto_loop, "current_broker", return_value="groww"), \
+             patch.object(auto_loop, "load_connector", return_value=gw), \
+             patch("builtins.open", mock_open(read_data=json.dumps({"orders": [order]}))):
+            ok, out = auto_loop.place_order()
+        self.assertFalse(ok)
+        self.assertIn("target_price", out.lower())
+
+    def test_place_order_returns_structured_dict(self):
+        order = self._make_order()
+        gw = self._groww_connector()
+        with patch.object(auto_loop, "current_broker", return_value="groww"), \
+             patch.object(auto_loop, "load_connector", return_value=gw), \
+             patch("builtins.open", mock_open(read_data=json.dumps({"orders": [order]}))):
+            ok, out = auto_loop.place_order()
+        self.assertTrue(ok)
+        self.assertIsInstance(out, dict)
+        self.assertIn("ticket", out)
+        self.assertIn("stop_price", out)
+        self.assertIn("target_price", out)
+        self.assertIn("raw_result", out)
+
+
+class SameDayCooldownTests(unittest.TestCase):
+    """Tests for same-day symbol cooldown and daily trade cap."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.path = os.path.join(self.tmpdir.name, "traded_today.json")
+
+    def _write_traded(self, date, symbols):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        with open(self.path, "w") as f:
+            json.dump({date: symbols}, f)
+
+    def test_is_symbol_traded_today_blocks_reentry(self):
+        today = "2026-12-14"
+        self._write_traded(today, ["WIPRO", "RELIANCE"])
+        with patch.object(auto_loop, "TRADED_TODAY_PATH", self.path), \
+             patch.object(auto_loop, "ist_date_str", return_value=today):
+            self.assertTrue(auto_loop.is_symbol_traded_today("WIPRO.NS"))
+            self.assertFalse(auto_loop.is_symbol_traded_today("TCS.NS"))
+
+    def test_record_traded_today_persists_symbol(self):
+        today = "2026-12-14"
+        self._write_traded(today, ["WIPRO"])
+        with patch.object(auto_loop, "TRADED_TODAY_PATH", self.path), \
+             patch.object(auto_loop, "ist_date_str", return_value=today):
+            auto_loop.record_traded_today("TCS.NS")
+            self.assertTrue(auto_loop.is_symbol_traded_today("TCS.NS"))
+            self.assertTrue(auto_loop.is_symbol_traded_today("WIPRO.NS"))
+
+    def test_daily_cap_blocks_after_max_entries(self):
+        today = "2026-12-14"
+        self._write_traded(today, ["A", "B", "C"])
+        with patch.object(auto_loop, "TRADED_TODAY_PATH", self.path), \
+             patch.object(auto_loop, "ist_date_str", return_value=today):
+            traded = auto_loop.load_traded_today()
+            self.assertEqual(len(traded), auto_loop.MAX_DAILY_ENTRIES)
+            self.assertTrue(len(traded) >= auto_loop.MAX_DAILY_ENTRIES)
+
+
+class MISProductTests(unittest.TestCase):
+    """Tests that Groww intraday trades use MIS product."""
+
+    def test_fetch_balance_reads_mis_balance_available_with_cnc_fallback(self):
+        # mis_balance_available present
+        gw = type("Groww", (), {
+            "get_available_margin": lambda self: {
+                "equity_margin_details": {"mis_balance_available": 1234.5, "cnc_balance_available": 100.0}
+            }
+        })()
+        with patch.object(auto_loop, "current_broker", return_value="groww"), \
+             patch.object(auto_loop, "load_connector", return_value=gw):
+            ok, cash = auto_loop.fetch_balance()
+        self.assertTrue(ok)
+        self.assertEqual(cash, 1234.5)
+
+    def test_fetch_balance_falls_back_to_cnc_balance_available(self):
+        gw = type("Groww", (), {
+            "get_available_margin": lambda self: {
+                "equity_margin_details": {"cnc_balance_available": 500.0}
+            }
+        })()
+        with patch.object(auto_loop, "current_broker", return_value="groww"), \
+             patch.object(auto_loop, "load_connector", return_value=gw):
+            ok, cash = auto_loop.fetch_balance()
+        self.assertTrue(ok)
+        self.assertEqual(cash, 500.0)
+
+    def test_place_order_ticket_uses_mis_product(self):
+        order = {
+            "symbol": "WIPRO.NS",
+            "qty": "3",
+            "side": "buy",
+            "type": "market",
+            "stop_loss_stop_price": "201.37",
+            "take_profit_limit_price": "205.43",
+        }
+        with patch.object(auto_loop, "current_broker", return_value="groww"), \
+             patch.object(auto_loop, "load_connector") as load_connector, \
+             patch.object(auto_loop, "open", mock_open(read_data=json.dumps({"orders": [order]}))), \
+             patch.object(auto_loop.os.path, "exists", return_value=True):
+            captured = {}
+            gw = type("Groww", (), {
+                "place_order_with_stops": lambda self, ticket_json, stop_price, target_price, delay_seconds=10: (
+                    captured.update(ticket=ticket_json) or {"entry": {"groww_order_id": "ORD1"}}
+                )
+            })()
+            load_connector.return_value = gw
+            ok, out = auto_loop.place_order()
+        self.assertTrue(ok)
+        self.assertEqual(captured["ticket"]["product"], "MIS")
+
+
+class MegabullOrderFlowTests(unittest.TestCase):
+    def test_successful_megabull_order_records_trade_and_fill_details(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        original_cwd = os.getcwd()
+        os.chdir(temp_dir.name)
+        self.addCleanup(os.chdir, original_cwd)
+        os.makedirs("trader")
+
+        order = {
+            "symbol": "HDFCBANK.NS",
+            "qty": "389",
+            "side": "buy",
+            "type": "market",
+            "stop_loss_stop_price": "873.92",
+            "take_profit_limit_price": "891.58",
+        }
+        with open("trader/orders.json", "w") as f:
+            json.dump({"orders": [order]}, f)
+        with open("trader/plan.json", "w") as f:
+            json.dump({"symbol": "HDFCBANK.NS"}, f)
+
+        connector = type("MegaBull", (), {
+            "place_order": lambda self, ticket, product="MIS": {
+                "id": 929298,
+                "instrumentName": "HDFCBANK",
+                "qty": 389,
+                "price": 882.65,
+                "status": "COMPLETE",
+            }
+        })()
+        hit = {"symbol": "HDFCBANK.NS", "price": 875.0, "rsi": 67, "setups": ["breakout_20d"]}
+        with ExitStack() as patches:
+            patches.enter_context(patch.object(auto_loop, "SKILL_DIR", temp_dir.name))
+            patches.enter_context(patch.object(
+                auto_loop, "ist_now", return_value=datetime.datetime(2026, 12, 15, 9, 46)))
+            for name, value in (
+                ("is_market_hours", True),
+                ("scan_universe", [hit]),
+                ("current_broker", "megabull"),
+                ("rank_hits", [hit]),
+                ("select_signal", (hit, [])),
+                ("check_news", ("Nothing new.", True)),
+                ("refresh_signal_price", 882.75),
+                ("create_plan", (True, "Exit plan")),
+                ("add_alerts", (True, "Alerts added")),
+                ("fetch_balance", (True, 458914.0)),
+                ("run_budget", (True, "Budget sized")),
+                ("run_risk", (True, "Risk passed")),
+                ("is_entry_window", True),
+                ("is_symbol_traded_today", False),
+                ("load_traded_today", []),
+                ("load_connector", connector),
+                ("record_broker_result", (True, "")),
+            ):
+                patches.enter_context(patch.object(
+                    auto_loop, name, return_value=value))
+            record_traded_today = patches.enter_context(
+                patch.object(auto_loop, "record_traded_today"))
+            patches.enter_context(
+                patch.object(auto_loop.time, "sleep", side_effect=KeyboardInterrupt))
+            with self.assertRaises(KeyboardInterrupt):
+                auto_loop.main()
+
+        record_traded_today.assert_called_once_with("HDFCBANK.NS")
+        with open("trader/plan.json", "r") as f:
+            plan = json.load(f)
+        self.assertEqual(plan["orders"][0]["symbol"], "HDFCBANK.NS")
+        self.assertEqual(plan["orders"][0]["qty"], 389)
+        self.assertEqual(plan["orders"][0]["price"], 882.65)
+        self.assertEqual(plan["orders"][0]["order_id"], 929298)
+        self.assertEqual(plan["orders"][1]["price"], 873.92)
+        self.assertEqual(plan["orders"][2]["price"], 891.58)
 
 
 if __name__ == "__main__":

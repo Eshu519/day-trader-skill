@@ -11,6 +11,93 @@ INTERVAL = 600  # 10 min
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PYTHON = sys.executable
 
+# IST market-hours / entry-window gate constants (Asia/Kolkata)
+MARKET_OPEN = "09:15"
+MARKET_CLOSE = "15:30"
+ENTRY_START = "09:35"
+ENTRY_END = "14:30"
+MAX_DAILY_ENTRIES = 3  # configurable daily cap on new entries
+TRADED_TODAY_PATH = os.path.join("trader", "state", "traded_today.json")
+
+
+def ist_now():
+    """Current wall-clock time in Asia/Kolkata (IST)."""
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.datetime.now(ZoneInfo("Asia/Kolkata"))
+    except ImportError:
+        # Fallback: fixed UTC+5:30 offset (IST has no DST)
+        return (datetime.datetime.now(datetime.timezone.utc)
+                + datetime.timedelta(hours=5, minutes=30))
+
+
+def ist_date_str(ist_time=None):
+    """Return IST date as YYYY-MM-DD."""
+    return (ist_time or ist_now()).strftime("%Y-%m-%d")
+
+
+def _ist_time(ist_time, hour, minute):
+    """Build an IST time at hour:minute on the same day as ist_time."""
+    base = ist_time or ist_now()
+    return base.replace(hour=hour, minute=minute, second=0, microsecond=0)
+
+
+def is_market_hours(ist_time=None):
+    """True if within NSE regular hours (09:15-15:30 IST, Mon-Fri)."""
+    t = ist_time or ist_now()
+    if t.weekday() >= 5:  # Saturday=5, Sunday=6
+        return False
+    open_t = _ist_time(t, 9, 15)
+    close_t = _ist_time(t, 15, 30)
+    return open_t <= t <= close_t
+
+
+def is_entry_window(ist_time=None):
+    """True if within the new-entry window (09:35-14:30 IST)."""
+    t = ist_time or ist_now()
+    start_t = _ist_time(t, 9, 35)
+    end_t = _ist_time(t, 14, 30)
+    return start_t <= t <= end_t
+
+
+def load_traded_today():
+    """Return the list of symbols already traded today (IST date)."""
+    try:
+        with open(TRADED_TODAY_PATH, "r") as f:
+            data = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return []
+    today = ist_date_str()
+    return data.get(today, [])
+
+
+def save_traded_today(symbols):
+    """Persist the list of symbols traded today, keyed by IST date."""
+    os.makedirs(os.path.dirname(TRADED_TODAY_PATH), exist_ok=True)
+    try:
+        with open(TRADED_TODAY_PATH, "r") as f:
+            data = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        data = {}
+    data[ist_date_str()] = symbols
+    with open(TRADED_TODAY_PATH, "w") as f:
+        json.dump(data, f, indent=2)
+
+
+def is_symbol_traded_today(symbol):
+    """True if the symbol was already traded today (even if the position closed)."""
+    traded = {normalize_symbol(s) for s in load_traded_today()}
+    return normalize_symbol(symbol) in traded
+
+
+def record_traded_today(symbol):
+    """Record that a symbol was traded today."""
+    symbols = load_traded_today()
+    norm = normalize_symbol(symbol)
+    if norm not in symbols:
+        symbols.append(norm)
+        save_traded_today(symbols)
+
 
 def current_broker():
     """The broker named in trader/config.json (default: megabull, the paper account)."""
@@ -285,7 +372,11 @@ def fetch_balance():
             margin = gw.get_available_margin()
             if margin:
                 equity_margin = margin.get("equity_margin_details", {})
-                available_cash = equity_margin.get("cnc_balance_available", 0)
+                # Intraday (MIS) available equity margin; fall back to CNC if the
+                # field name differs in groww_connector.py.
+                available_cash = (equity_margin.get("mis_balance_available")
+                                  or equity_margin.get("cnc_balance_available")
+                                  or 0)
             else:
                 available_cash = 0
             source = "groww"
@@ -337,6 +428,13 @@ def place_order():
     except Exception as e:
         return False, f"Failed to read orders: {e}"
 
+    stop_price = (order.get("stop_loss_stop_price")
+                  or order.get("stop_price")
+                  or order.get("plan", {}).get("stop"))
+    target_price = (order.get("take_profit_limit_price")
+                    or order.get("target_price")
+                    or order.get("plan", {}).get("target"))
+
     if broker == "megabull":
         ticket = {
             'symbol': order.get('symbol'),
@@ -350,7 +448,17 @@ def place_order():
         try:
             mb = load_connector("megabull")
             result = mb.place_order(ticket, product='MIS')
-            return True, json.dumps(result, indent=2)
+            result_data = result if isinstance(result, dict) else {}
+            recorded_ticket = dict(ticket)
+            recorded_ticket["price"] = (result_data.get("price")
+                                        or ticket.get("limit_price")
+                                        or 0)
+            return True, {
+                "ticket": recorded_ticket,
+                "stop_price": stop_price,
+                "target_price": target_price,
+                "raw_result": result,
+            }
         except Exception as e:
             return False, f"MegaBull order failed: {type(e).__name__}: {e}"
 
@@ -360,18 +468,38 @@ def place_order():
         'side': order.get('side', 'buy').upper(),
         'order_type': order.get('type', 'market').upper(),
         'price': float(order.get('limit_price', 0)) if order.get('limit_price') else 0,
-        'product': 'CNC'
+        'product': 'MIS'
     }
     try:
         gw = load_connector("groww")
+        # Read stop/target prices from the bracket-order schema fields, falling
+        # back to the plan object. Abort if either price is missing or <= 0
+        # rather than computing 0 * 0.99 / 0 * 1.01.
+        try:
+            stop_price = float(stop_price)
+        except (TypeError, ValueError):
+            stop_price = 0.0
+        try:
+            target_price = float(target_price)
+        except (TypeError, ValueError):
+            target_price = 0.0
+        if stop_price <= 0:
+            return False, "Aborting Groww order: stop_price must be > 0 (got %r)" % stop_price
+        if target_price <= 0:
+            return False, "Aborting Groww order: target_price must be > 0 (got %r)" % target_price
         # Place entry order with stop-loss and take-profit trigger orders
         result = gw.place_order_with_stops(
             ticket_json=ticket,
-            stop_price=float(order.get('stop_price', 0)) if order.get('stop_price') else float(order.get('limit_price', 0)) * 0.99,
-            target_price=float(order.get('target_price', 0)) if order.get('target_price') else float(order.get('limit_price', 0)) * 1.01,
+            stop_price=stop_price,
+            target_price=target_price,
             delay_seconds=10,
         )
-        return True, json.dumps(result, indent=2)
+        return True, {
+            "ticket": ticket,
+            "stop_price": stop_price,
+            "target_price": target_price,
+            "raw_result": result,
+        }
     except Exception as e:
         return False, f"Groww order failed: {type(e).__name__}: {e}"
 
@@ -391,6 +519,14 @@ def record_broker_result(success, broker_id, filled_qty=0, filled_price=0):
 def main():
     while True:
         print(f"\n=== Auto-signal loop: {time.strftime('%Y-%m-%d %H:%M')} ===")
+
+        # IST market-hours & entry-window gate: skip scans and broker APIs
+        # outside NSE regular hours (09:15-15:30 IST, Mon-Fri).
+        now_ist = ist_now()
+        if not is_market_hours(now_ist):
+            print("Outside NSE market hours (09:15-15:30 IST, Mon-Fri); sleeping.")
+            time.sleep(INTERVAL)
+            continue
 
         print("Scanning India universe...")
         india_hits = scan_universe("trader/universe_india.txt", limit=500)
@@ -480,27 +616,63 @@ def main():
                 time.sleep(INTERVAL)
                 continue
 
+            # Entry-window gate: only place new entries between 09:35 and 14:30 IST.
+            if not is_entry_window(now_ist):
+                print("Outside entry window (09:35-14:30 IST); skipping new entry this cycle.")
+                time.sleep(INTERVAL)
+                continue
+
+            # Same-day symbol cooldown: block re-entering a symbol already traded today.
+            if is_symbol_traded_today(symbol):
+                print("Skipping %s: already traded today (same-day cooldown)." % symbol)
+                time.sleep(INTERVAL)
+                continue
+
+            # Daily trade cap: cap total new entries per day.
+            traded_today = load_traded_today()
+            if len(traded_today) >= MAX_DAILY_ENTRIES:
+                print("Daily entry cap (%d) reached; skipping new entry this cycle." % MAX_DAILY_ENTRIES)
+                time.sleep(INTERVAL)
+                continue
+
             print(f"Placing order via {broker}...")
             order_ok, order_out = place_order()
             if order_ok:
                 print(f"{broker} order placed: {order_out}")
-                try:
-                    order_result = json.loads(order_out)
-                    # place_order_with_stops returns dict with entry/stop_loss/take_profit
-                    entry_result = order_result.get("entry", order_result)
-                    broker_id = (entry_result.get("groww_order_id") or
-                                 entry_result.get("order_id") or
-                                 entry_result.get("id") or "")
-                    stop_result = order_result.get("stop_loss", {})
-                    target_result = order_result.get("take_profit", {})
-                    stop_id = stop_result.get("groww_order_id") or stop_result.get("order_id") or ""
-                    target_id = target_result.get("groww_order_id") or target_result.get("order_id") or ""
-                    broker_id = broker_id or stop_id or target_id
-                except Exception:
-                    broker_id = ""
+
+                # Both broker paths return the same structured result shape.
+                if isinstance(order_out, dict):
+                    ticket = order_out.get("ticket", {})
+                    stop_price = order_out.get("stop_price")
+                    target_price = order_out.get("target_price")
+                    order_result = order_out.get("raw_result", order_out)
+                else:
+                    try:
+                        order_result = json.loads(order_out)
+                    except Exception:
+                        order_result = {}
+                    ticket = {}
+                    stop_price = None
+                    target_price = None
+
+                # place_order_with_stops returns dict with entry/stop_loss/take_profit
+                entry_result = order_result.get("entry", order_result) if isinstance(order_result, dict) else {}
+                broker_id = (entry_result.get("groww_order_id") or
+                             entry_result.get("order_id") or
+                             entry_result.get("id") or "")
+                stop_result = order_result.get("stop_loss", {}) if isinstance(order_result, dict) else {}
+                target_result = order_result.get("take_profit", {}) if isinstance(order_result, dict) else {}
+                stop_id = stop_result.get("groww_order_id") or stop_result.get("order_id") or ""
+                target_id = target_result.get("groww_order_id") or target_result.get("order_id") or ""
+                broker_id = broker_id or stop_id or target_id
+
                 record_ok, record_out = record_broker_result(True, broker_id)
                 if record_ok:
                     print("Order recorded in broker log")
+
+                # Record the symbol as traded today (same-day cooldown).
+                order_symbol = ticket.get("symbol") or symbol
+                record_traded_today(order_symbol)
 
                 # Update plan.json with all three orders (entry, stop_loss, take_profit)
                 try:
@@ -515,14 +687,16 @@ def main():
                             "side": "BUY",
                             "qty": int(float(ticket.get("qty", 0))),
                             "price": float(ticket.get("price", 0)),
-                            "order_id": entry_result.get("groww_order_id") or entry_result.get("order_id") or "",
+                            "order_id": (entry_result.get("groww_order_id")
+                                         or entry_result.get("order_id")
+                                         or entry_result.get("id") or ""),
                             "type": "ENTRY",
                         },
                         {
                             "symbol": ticket.get("symbol"),
                             "side": "SELL",
                             "qty": int(float(ticket.get("qty", 0))),
-                            "price": float(stop_price),
+                            "price": float(stop_price) if stop_price else 0.0,
                             "order_id": stop_result.get("groww_order_id") or stop_result.get("order_id") or "",
                             "type": "STOP_LOSS",
                         },
@@ -530,7 +704,7 @@ def main():
                             "symbol": ticket.get("symbol"),
                             "side": "SELL",
                             "qty": int(float(ticket.get("qty", 0))),
-                            "price": float(target_price),
+                            "price": float(target_price) if target_price else 0.0,
                             "order_id": target_result.get("groww_order_id") or target_result.get("order_id") or "",
                             "type": "TAKE_PROFIT",
                         },
