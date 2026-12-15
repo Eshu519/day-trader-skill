@@ -2,9 +2,12 @@ import io
 import json
 import os
 import shutil
+import sys
 import tempfile
+import types
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
+from unittest.mock import patch
 
 from _load import load, ROOT, FIX
 
@@ -301,6 +304,223 @@ class Flow(unittest.TestCase):
                             "--portfolio", self.pf, "--config", self.cfg, "--state", self.state])
         self.assertEqual(code, 1)
         self.assertNotIn("Traceback", err)
+
+
+class FakeGrowwAPI:
+    """Fake growwapi SDK for testing groww_connector without network."""
+
+    EXCHANGE_NSE = "NSE"
+    SEGMENT_CASH = "CASH"
+    PRODUCT_CNC = "CNC"
+    PRODUCT_MIS = "MIS"
+    PRODUCT_NRML = "NRML"
+    ORDER_TYPE_LIMIT = "LIMIT"
+    ORDER_TYPE_MARKET = "MARKET"
+    TRANSACTION_TYPE_BUY = "BUY"
+    TRANSACTION_TYPE_SELL = "SELL"
+    VALIDITY_DAY = "DAY"
+    SMART_ORDER_TYPE_OCO = "OCO"
+
+
+class GrowwConnectorTests(unittest.TestCase):
+    """Tests for groww_connector MIS product, OCO smart order, and live quote."""
+
+    def _load_connector(self):
+        sdk = types.ModuleType("growwapi")
+        sdk.GrowwAPI = FakeGrowwAPI
+        with patch.dict(sys.modules, {"growwapi": sdk}):
+            return load("trader-broker", "groww_connector")
+
+    def _fake_client(self, responses=None, calls=None):
+        """Return a fake GrowwAPI client recording calls and returning canned responses."""
+        responses = responses or {}
+        calls = calls or []
+
+        class Client:
+            def __init__(self):
+                self.calls = calls
+
+            def place_order(self, **kwargs):
+                self.calls.append(("place_order", dict(kwargs)))
+                return responses.get("place_order", {"order_id": "ORD1"})
+
+            def create_smart_order(self, **kwargs):
+                self.calls.append(("create_smart_order", dict(kwargs)))
+                return responses.get("create_smart_order", {"smart_order_id": "SMART1"})
+
+            def get_order_status(self, **kwargs):
+                self.calls.append(("get_order_status", dict(kwargs)))
+                return responses.get("get_order_status",
+                                     {"status": "COMPLETE", "filled_quantity": 8})
+
+            def get_quote(self, **kwargs):
+                self.calls.append(("get_quote", dict(kwargs)))
+                return responses.get("get_quote", {"last_price": 100.0})
+
+        return Client()
+
+    def _run_without_proxy(self, connector, fn, *args, **kwargs):
+        """Run a connector function bypassing _proxy_call (no SOCKS5 proxy in tests)."""
+        with patch.object(connector, "_proxy_call", side_effect=lambda func, *a, **k: func(*a, **k)):
+            return fn(*args, **kwargs)
+
+    def test_product_mis_exposed(self):
+        connector = self._load_connector()
+        self.assertEqual(connector.PRODUCT_MIS, "MIS")
+        self.assertEqual(connector.PRODUCT_CNC, "CNC")
+
+    def test_normalize_symbol_strips_suffixes(self):
+        connector = self._load_connector()
+        self.assertEqual(connector._normalize_symbol("HDFCBANK.NS"), "HDFCBANK")
+        self.assertEqual(connector._normalize_symbol("RELIANCE.NSE"), "RELIANCE")
+        self.assertEqual(connector._normalize_symbol("TCS"), "TCS")
+
+    def test_round_to_tick(self):
+        connector = self._load_connector()
+        self.assertEqual(connector._round_to_tick(100.03), 100.05)
+        self.assertEqual(connector._round_to_tick(100.02), 100.00)
+        self.assertEqual(connector._round_to_tick(201.37 * 0.997), 200.75)
+
+    def test_get_live_quote_returns_groww_only(self):
+        connector = self._load_connector()
+        client = self._fake_client()
+        connector.groww = client
+        quote = self._run_without_proxy(connector, connector.get_live_quote, "HDFCBANK.NS")
+        self.assertEqual(quote, {"ltp": 100.0, "source": "groww"})
+        self.assertEqual(client.calls[0][0], "get_quote")
+        self.assertEqual(client.calls[0][1]["trading_symbol"], "HDFCBANK")
+
+    def test_place_stop_loss_uses_mis_and_tick_buffer(self):
+        connector = self._load_connector()
+        client = self._fake_client()
+        connector.groww = client
+        self._run_without_proxy(connector, connector.place_stop_loss, "HDFCBANK.NS", 8, 201.37)
+        call = client.calls[-1]
+        self.assertEqual(call[0], "place_order")
+        kwargs = call[1]
+        self.assertEqual(kwargs["product"], "MIS")
+        # SL limit buffer: 201.37 * 0.997 = 200.76589 -> tick 200.75
+        self.assertEqual(kwargs["price"], 200.75)
+        self.assertEqual(kwargs["trigger_price"], 201.37)
+        self.assertEqual(kwargs["transaction_type"], "SELL")
+
+    def test_place_take_profit_uses_mis(self):
+        connector = self._load_connector()
+        client = self._fake_client()
+        connector.groww = client
+        self._run_without_proxy(connector, connector.place_take_profit, "HDFCBANK.NS", 8, 205.43)
+        call = client.calls[-1]
+        self.assertEqual(call[0], "place_order")
+        kwargs = call[1]
+        self.assertEqual(kwargs["product"], "MIS")
+        self.assertEqual(kwargs["price"], 205.43)
+        self.assertEqual(kwargs["trigger_price"], 205.43)
+
+    def test_place_order_with_stops_uses_oco_smart_order(self):
+        connector = self._load_connector()
+        client = self._fake_client()
+        connector.groww = client
+        ticket = {
+            "symbol": "HDFCBANK.NS",
+            "qty": 8,
+            "side": "BUY",
+            "order_type": "MARKET",
+            "price": 0,
+            "product": "MIS",
+        }
+        result = self._run_without_proxy(connector, connector.place_order_with_stops,
+                                         ticket, stop_price=201.37, target_price=205.43)
+        self.assertIn("entry", result)
+        self.assertIn("exit", result)
+        # Verify create_smart_order was called with OCO payload
+        smart_calls = [c for c in client.calls if c[0] == "create_smart_order"]
+        self.assertEqual(len(smart_calls), 1)
+        kwargs = smart_calls[0][1]
+        self.assertEqual(kwargs["smart_order_type"], "OCO")
+        self.assertEqual(kwargs["segment"], "CASH")
+        self.assertEqual(kwargs["exchange"], "NSE")
+        self.assertEqual(kwargs["duration"], "DAY")
+        self.assertEqual(kwargs["product_type"], "MIS")
+        self.assertEqual(kwargs["transaction_type"], "SELL")
+        self.assertEqual(kwargs["net_position_quantity"], 8)
+        self.assertEqual(kwargs["target"]["trigger_price"], "205.43")
+        self.assertEqual(kwargs["target"]["order_type"], "LIMIT")
+        self.assertEqual(kwargs["target"]["price"], "205.43")
+        self.assertEqual(kwargs["stop_loss"]["trigger_price"], "201.37")
+        self.assertEqual(kwargs["stop_loss"]["order_type"], "LIMIT")
+        # SL limit price: 201.37 * 0.997 = 200.76589 -> tick 200.75
+        self.assertEqual(kwargs["stop_loss"]["price"], "200.75")
+
+    def test_place_order_with_stops_falls_back_to_single_sl(self):
+        connector = self._load_connector()
+        client = self._fake_client()
+        # No create_smart_order on the client -> fallback path
+        client.create_smart_order = None
+        connector.groww = client
+        ticket = {
+            "symbol": "HDFCBANK.NS",
+            "qty": 8,
+            "side": "BUY",
+            "order_type": "MARKET",
+            "price": 0,
+            "product": "MIS",
+        }
+        result = self._run_without_proxy(connector, connector.place_order_with_stops,
+                                         ticket, stop_price=201.37, target_price=205.43)
+        self.assertIn("entry", result)
+        self.assertIn("exit", result)
+        # Should have placed a single stop-loss order, not two SELL orders
+        place_calls = [c for c in client.calls if c[0] == "place_order"]
+        self.assertEqual(len(place_calls), 2)  # entry + single SL
+        sl_call = place_calls[-1][1]
+        self.assertEqual(sl_call["transaction_type"], "SELL")
+        self.assertEqual(sl_call["product"], "MIS")
+
+    def test_place_order_with_stops_emergency_flatten_on_sl_failure(self):
+        connector = self._load_connector()
+        client = self._fake_client()
+        # make place_order fail for SL but succeed for entry and flatten
+        call_count = {"n": 0}
+
+        class FailingClient:
+            def __init__(self):
+                self.calls = []
+
+            def place_order(self, **kwargs):
+                self.calls.append(("place_order", dict(kwargs)))
+                call_count["n"] += 1
+                if call_count["n"] == 1:
+                    return {"order_id": "ORD1"}  # entry succeeds
+                if call_count["n"] == 2:
+                    raise RuntimeError("SL placement failed")  # SL fails
+                return {"order_id": "FLATTEN1"}  # emergency flatten succeeds
+
+            def create_smart_order(self, **kwargs):
+                raise RuntimeError("OCO unavailable")
+
+            def get_order_status(self, **kwargs):
+                return {"status": "COMPLETE", "filled_quantity": 8}
+
+        failing = FailingClient()
+        connector.groww = failing
+        ticket = {
+            "symbol": "HDFCBANK.NS",
+            "qty": 8,
+            "side": "BUY",
+            "order_type": "MARKET",
+            "price": 0,
+            "product": "MIS",
+        }
+        # flatten_position will call place_order again -> should succeed as emergency flatten
+        result = self._run_without_proxy(connector, connector.place_order_with_stops,
+                                         ticket, stop_price=201.37, target_price=205.43)
+        self.assertIn("entry", result)
+        self.assertIn("exit", result)
+        # Last call should be the emergency market flatten SELL
+        last_call = failing.calls[-1]
+        self.assertEqual(last_call[0], "place_order")
+        self.assertEqual(last_call[1]["transaction_type"], "SELL")
+        self.assertEqual(last_call[1]["order_type"], "MARKET")
 
 
 if __name__ == "__main__":
