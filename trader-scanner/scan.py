@@ -519,8 +519,19 @@ def find_setups(closes):
                   "run_pct": run * 100, "range5_pct": rng5 * 100}
 
 
+# Institutional liquidity pre-filters (NSE cash segment)
+MIN_PRICE = 100.0          # reject sub-Rs 100 penny stocks
+MAX_PRICE = 10000.0        # reject ultra-expensive outliers
+MIN_RUPEE_TURNOVER = 150000000.0  # Rs 15 Cr 20-day average daily rupee turnover
+
+
 def scan_daily(data, symbols, now_utc, min_price, min_volume):
-    """Pure. data = {SYM: series}. Returns (hits, counts, last_date)."""
+    """Pure. data = {SYM: series}. Returns (hits, counts, last_date).
+
+    Applies institutional liquidity pre-filters: price between Rs 100 and
+    Rs 10,000, and 20-day average daily rupee turnover (close * volume)
+    of at least Rs 15 Cr.
+    """
     hits, dates = [], {}
     counts = {"requested": len(symbols), "fetched": 0, "illiquid": 0, "short": 0, "scanned": 0}
     for sym in symbols:
@@ -537,6 +548,14 @@ def scan_daily(data, symbols, now_utc, min_price, min_volume):
         if price is None or price < min_price or (min_volume > 0 and (vol is None or vol < min_volume)):
             counts["illiquid"] += 1
             continue
+        # Institutional liquidity pre-filters
+        if price < MIN_PRICE or price > MAX_PRICE:
+            counts["illiquid"] += 1
+            continue
+        turnover = price * (vol or 0)
+        if turnover < MIN_RUPEE_TURNOVER:
+            counts["illiquid"] += 1
+            continue
         if len(bars) < MIN_DAILY_BARS:
             counts["short"] += 1
             continue
@@ -548,8 +567,9 @@ def scan_daily(data, symbols, now_utc, min_price, min_volume):
         if tags:
             hits.append({"symbol": sym, "setups": tags, "price": round(closes[-1], 2),
                          "close_date": d_last.isoformat(), "rsi": round(nums["rsi"], 1),
-                         "volume": int(vol) if vol is not None else None})
-    hits.sort(key=lambda h: (-(h["price"] * (h["volume"] or 0)), h["symbol"]))  # most dollars traded first
+                         "volume": int(vol) if vol is not None else None,
+                         "turnover": round(turnover, 2)})
+    hits.sort(key=lambda h: (-(h.get("turnover") or h["price"] * (h["volume"] or 0)), h["symbol"]))
     last_date = max(dates, key=lambda d: (dates[d], d)) if dates else None
     counts["hits"] = len(hits)
     return hits, counts, last_date

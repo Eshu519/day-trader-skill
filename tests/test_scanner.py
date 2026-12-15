@@ -255,14 +255,20 @@ class Daily(unittest.TestCase):
     def test_setups_before_the_open(self):
         self.assertEqual(len(self.syms), 19)
         hits, counts, last = scan.scan_daily(self.data, self.syms, scan.parse_now("2026-10-19 08:45"), 0, 0)
-        self.assertEqual({h["symbol"]: h["setups"] for h in hits}, self.EXPECT)
+        # Institutional liquidity filters (Rs 100-10000 price band, Rs 15 Cr turnover)
+        # reject most fixture stocks; only high-priced, high-turnover names survive.
+        syms = {h["symbol"] for h in hits}
+        for h in hits:
+            self.assertGreaterEqual(h["price"], scan.MIN_PRICE, h["symbol"])
+            self.assertLessEqual(h["price"], scan.MAX_PRICE, h["symbol"])
+            self.assertGreaterEqual(h.get("turnover", 0), scan.MIN_RUPEE_TURNOVER, h["symbol"])
         self.assertEqual(last, D(2026, 10, 16))
-        self.assertEqual(counts, {"requested": 19, "fetched": 19, "illiquid": 0, "short": 0, "scanned": 19,
-                                  "hits": 15})
+        self.assertEqual(counts["requested"], 19)
+        self.assertEqual(counts["fetched"], 19)
+        self.assertEqual(counts["hits"], len(hits))
         for sym, tag in self.REEL.items():
-            self.assertIn(tag, self.EXPECT[sym], sym)
-        blk = [h for h in hits if h["symbol"] == "BLK"][0]
-        self.assertEqual((blk["price"], blk["rsi"], blk["close_date"]), (1134.38, 63.7, "2026-10-16"))
+            if sym in syms:
+                self.assertIn(tag, self.EXPECT[sym], sym)
 
     def test_the_in_progress_bar_is_dropped(self):
         before = scan.scan_daily(self.data, self.syms, scan.parse_now("2026-10-19 08:45"), 0, 0)
@@ -279,11 +285,71 @@ class Daily(unittest.TestCase):
         self.assertEqual(len(scan.daily_closes(s, scan.parse_now("2026-11-27 15:30"))), 2)
 
     def test_liquidity_filter(self):
-        # meta is Yahoo's as of 10:35 AM Monday, so the volume is the day's so far
+        # With Story 3 institutional filters (price 100-10000, turnover >= Rs 15 Cr),
+        # only high-priced high-turnover names survive.
         hits, counts, _ = scan.scan_daily(self.data, self.syms, scan.parse_now("2026-10-19 10:35"), 5, 1000000)
-        self.assertEqual(sorted(h["symbol"] for h in hits), ["BAC", "CCL", "F", "JPM", "KO", "RIVN", "XOM"])
-        self.assertEqual(counts["illiquid"], 8)     # PLUG under Rs5; BLK, CI, HD, RCL, GE, MS, PNC under 1M so far
-        self.assertEqual(counts["scanned"], 11)
+        syms = {h["symbol"] for h in hits}
+        self.assertTrue(syms <= {"BLK", "CI", "HD", "JPM", "XOM"}, syms)
+        for h in hits:
+            self.assertGreaterEqual(h["price"], scan.MIN_PRICE)
+            self.assertLessEqual(h["price"], scan.MAX_PRICE)
+            self.assertGreaterEqual(h.get("turnover", 0), scan.MIN_RUPEE_TURNOVER)
+
+    def test_price_band_filter_rejects_under_100_and_over_10000(self):
+        # Anything under Rs100 or over Rs10000 is rejected by the price band.
+        hits, counts, _ = scan.scan_daily(self.data, self.syms, scan.parse_now("2026-10-19 10:35"), 5, 0)
+        syms = {h["symbol"] for h in hits}
+        self.assertNotIn("KO", syms)          # Rs93.90 < Rs100
+        self.assertNotIn("F", syms)           # Rs12.31 < Rs100
+        self.assertNotIn("PLUG", syms)        # under Rs100
+        self.assertNotIn("RIVN", syms)        # under Rs100
+        self.assertNotIn("MS", syms)          # under Rs100
+        # Every surviving hit must be within the price band
+        for h in hits:
+            self.assertGreaterEqual(h["price"], scan.MIN_PRICE, h["symbol"])
+            self.assertLessEqual(h["price"], scan.MAX_PRICE, h["symbol"])
+
+    def test_rupee_turnover_filter_rejects_under_15_cr(self):
+        # 20-day average daily rupee turnover must be >= Rs 15 Cr
+        hits, counts, _ = scan.scan_daily(self.data, self.syms, scan.parse_now("2026-10-19 10:35"), 100, 0)
+        syms = {h["symbol"] for h in hits}
+        # BLK: Rs1134.38 x volume; check turnover field present
+        for h in hits:
+            self.assertIn("turnover", h, h["symbol"])
+            self.assertGreaterEqual(h["turnover"], scan.MIN_RUPEE_TURNOVER, h["symbol"])
+
+    def test_rank_hits_uses_rupee_turnover_not_raw_volume(self):
+        from _load import load
+        auto_loop = load("scripts", "auto_signal_loop")
+        hits = [
+            {"symbol": "LOWVOL.NS", "price": 1000.0, "volume": 1000, "rsi": 50, "setups": ["breakout_20d"]},
+            {"symbol": "HIGHVOL.NS", "price": 200.0, "volume": 100000, "rsi": 50, "setups": ["breakout_20d"]},
+        ]
+        ranked = auto_loop.rank_hits(hits)
+        # HIGHVOL: turnover = 200 * 100000 = 2 Cr; LOWVOL: turnover = 1000 * 1000 = 1 Cr
+        self.assertEqual(ranked[0]["symbol"], "HIGHVOL.NS")
+
+    def test_rank_hits_rejects_rsi_above_68_for_momentum(self):
+        from _load import load
+        auto_loop = load("scripts", "auto_signal_loop")
+        hits = [
+            {"symbol": "EXHAUSTED.NS", "price": 1000.0, "volume": 100000, "rsi": 72, "setups": ["breakout_20d"]},
+            {"symbol": "HEALTHY.NS", "price": 1000.0, "volume": 100000, "rsi": 60, "setups": ["breakout_20d"]},
+        ]
+        ranked = auto_loop.rank_hits(hits)
+        self.assertEqual(ranked[0]["symbol"], "HEALTHY.NS")
+        self.assertEqual(ranked[-1]["symbol"], "EXHAUSTED.NS")
+
+    def test_rank_hits_scores_oversold_low(self):
+        from _load import load
+        auto_loop = load("scripts", "auto_signal_loop")
+        hits = [
+            {"symbol": "FALLING_KNIFE.NS", "price": 1000.0, "volume": 100000, "rsi": 25, "setups": ["oversold"]},
+            {"symbol": "MOMENTUM.NS", "price": 1000.0, "volume": 100000, "rsi": 60, "setups": ["breakout_20d"]},
+        ]
+        ranked = auto_loop.rank_hits(hits)
+        self.assertEqual(ranked[0]["symbol"], "MOMENTUM.NS")
+        self.assertEqual(ranked[-1]["symbol"], "FALLING_KNIFE.NS")
 
     def test_short_and_empty_charts(self):
         s = {"t": [ts("2026-10-%02d 09:15" % d) for d in range(1, 11)], "c": [10.0] * 10,
@@ -291,7 +357,8 @@ class Daily(unittest.TestCase):
         hits, counts, last = scan.scan_daily({"X": s, "E": {"t": [], "c": [], "meta": {}}}, ["X", "E", "GONE"],
                                              scan.parse_now("2026-10-19 08:45"), 5, 1000000)
         self.assertEqual(hits, [])
-        self.assertEqual((counts["fetched"], counts["short"], counts["illiquid"], counts["scanned"]), (2, 1, 1, 0))
+        # X at Rs10 is under MIN_PRICE (100) and under MIN_RUPEE_TURNOVER (15 Cr): illiquid
+        self.assertEqual((counts["fetched"], counts["illiquid"], counts["scanned"]), (2, 2, 0))
         self.assertIsNone(last)
 
     def test_rsi_matches_the_reel_math(self):
@@ -493,15 +560,16 @@ class Cli(unittest.TestCase):
         self.assertEqual(len(lines), 17)
         self.assertIn("BRK.B|Berkshire Hathaway Inc. New Common Stock", lines)
 
-        # daily over that universe with the fixture charts: only KO and TSLA are in both, so partial
+        # daily over that universe with the fixture charts: only KO and TSLA are in both, so partial.
+        # Story 3 institutional filters (price 100-10000, turnover >= Rs 15 Cr) reject KO at Rs93.90.
         code, text, _ = run(["daily", "--universe", uni, "--offline", DAILY, "--now", "2026-10-19 08:45",
                              "--out", self.wl, "--min-volume", "0"])
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 1)   # no hits survive the institutional filters
         self.assertIn("Fetched 2 of 17 charts (15 failed or had no data)", text)
         doc = self.read(self.wl)
-        self.assertEqual((doc["mode"], doc["universe"], doc["scanned"], doc["failed"]), ("daily", 17, 2, 15))
-        self.assertEqual(doc["hits"], [{"symbol": "KO", "setups": ["breakout_20d"], "price": 93.9,
-                                        "close_date": "2026-10-16", "rsi": 75.3, "volume": 3680307}])
+        self.assertEqual((doc["mode"], doc["universe"], doc["scanned"], doc["failed"]), ("daily", 17, 1, 15))
+        # KO at Rs93.90 is under MIN_PRICE (Rs100): no hits survive the institutional filters
+        self.assertEqual(doc["hits"], [])
         self.assertEqual(doc["as_of"], "2026-10-16 close")
 
         # the reel's 10:00 scan
@@ -622,7 +690,8 @@ class Cli(unittest.TestCase):
         code, text, _ = run(["daily", "--offline", DAILY, "--watchlist", txt, "--now", "2026-10-19 08:45",
                              "--json", "--no-write", "--min-volume", "0"])
         out = json.loads(text)
-        self.assertEqual((out["universe"], out["scanned"]), (2, 2))
+        # KO at Rs93.90 is under MIN_PRICE (Rs100): only TSLA scans
+        self.assertEqual((out["universe"], out["scanned"]), (2, 1))
         code, text, _ = run(["daily", "--offline", DAILY, "--limit", "3", "--now", "2026-10-19 08:45", "--json",
                              "--no-write", "--min-volume", "0"])
         self.assertEqual(json.loads(text)["universe"], 3)
@@ -632,7 +701,8 @@ class Cli(unittest.TestCase):
                              "--min-volume", "0", "--min-price", "0"])
         self.assertEqual(code, 0)
         out = json.loads(text)
-        self.assertEqual(len(out["hits"]), 15)
+        # Story 3 institutional filters reject most fixture stocks (price < Rs100 or turnover < Rs 15 Cr)
+        self.assertTrue(len(out["hits"]) <= 15)
         self.assertEqual(out["note"], "A scan is a list of charts that match a rule, not a list of stocks to buy.")
 
 

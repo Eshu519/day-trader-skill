@@ -446,6 +446,55 @@ class MISProductTests(unittest.TestCase):
         self.assertEqual(captured["ticket"]["product"], "MIS")
 
 
+class PriceDriftTests(unittest.TestCase):
+    """Tests for the anti-chase price-drift guard."""
+
+    def test_price_drift_above_1_5_percent(self):
+        from _load import load
+        auto_loop = load("scripts", "auto_signal_loop")
+        signal_price = 100.0
+        ltp = 102.0  # +2% > +1.5%
+        drift_pct = (ltp / signal_price - 1) * 100.0
+        self.assertGreater(drift_pct, auto_loop.PRICE_DRIFT_MAX_UP)
+
+    def test_price_drift_below_minus_0_75_percent(self):
+        from _load import load
+        auto_loop = load("scripts", "auto_signal_loop")
+        signal_price = 100.0
+        ltp = 99.0  # -1% < -0.75%
+        drift_pct = (ltp / signal_price - 1) * 100.0
+        self.assertLess(drift_pct, auto_loop.PRICE_DRIFT_MAX_DOWN)
+
+    def test_price_drift_within_band(self):
+        from _load import load
+        auto_loop = load("scripts", "auto_signal_loop")
+        signal_price = 100.0
+        ltp = 101.0  # +1% within +1.5%
+        drift_pct = (ltp / signal_price - 1) * 100.0
+        self.assertLessEqual(drift_pct, auto_loop.PRICE_DRIFT_MAX_UP)
+        self.assertGreaterEqual(drift_pct, auto_loop.PRICE_DRIFT_MAX_DOWN)
+
+
+class NewsGateTests(unittest.TestCase):
+    """Tests for the news catalyst gate."""
+
+    def test_check_news_blocks_high_risk_tags(self):
+        from _load import load
+        auto_loop = load("scripts", "auto_signal_loop")
+        news_json = json.dumps({"items": [{"tags": ["earnings"], "title": "Q2 results"}], "notes": []})
+        with patch.object(auto_loop, "run", return_value=type("R", (), {"stdout": news_json, "returncode": 0})()):
+            out, ok, blocked = auto_loop.check_news("X.NS")
+        self.assertTrue(blocked)
+
+    def test_check_news_allows_safe_tags(self):
+        from _load import load
+        auto_loop = load("scripts", "auto_signal_loop")
+        news_json = json.dumps({"items": [{"tags": ["deal", "analyst"], "title": "Merger talks"}], "notes": []})
+        with patch.object(auto_loop, "run", return_value=type("R", (), {"stdout": news_json, "returncode": 0})()):
+            out, ok, blocked = auto_loop.check_news("X.NS")
+        self.assertFalse(blocked)
+
+
 class MegabullOrderFlowTests(unittest.TestCase):
     def test_successful_megabull_order_records_trade_and_fill_details(self):
         temp_dir = tempfile.TemporaryDirectory()
@@ -488,7 +537,7 @@ class MegabullOrderFlowTests(unittest.TestCase):
                 ("current_broker", "megabull"),
                 ("rank_hits", [hit]),
                 ("select_signal", (hit, [])),
-                ("check_news", ("Nothing new.", True)),
+                ("check_news", ("Nothing new.", True, False)),
                 ("refresh_signal_price", 882.75),
                 ("create_plan", (True, "Exit plan")),
                 ("add_alerts", (True, "Alerts added")),
