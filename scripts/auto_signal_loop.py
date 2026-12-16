@@ -36,8 +36,25 @@ except Exception:
     fetch_nifty_bars = None
 
 # Anti-chase price-drift guard (vs scanner daily close signal price).
+# Read from trader/config.json with these defaults; tunable for market conditions.
 PRICE_DRIFT_MAX_UP = 1.50   # skip if LTP is more than +1.5% above signal_price
 PRICE_DRIFT_MAX_DOWN = -0.75  # skip if LTP is more than -0.75% below signal_price
+
+
+def _price_drift_max_up():
+    try:
+        with open("trader/config.json", "r") as f:
+            return float(json.load(f).get("price_drift_max_up", PRICE_DRIFT_MAX_UP))
+    except Exception:
+        return PRICE_DRIFT_MAX_UP
+
+
+def _price_drift_max_down():
+    try:
+        with open("trader/config.json", "r") as f:
+            return float(json.load(f).get("price_drift_max_down", PRICE_DRIFT_MAX_DOWN))
+    except Exception:
+        return PRICE_DRIFT_MAX_DOWN
 
 # Relative strength: stock must beat Nifty 50 intraday % change by this much.
 RELATIVE_STRENGTH_PCT = 0.30
@@ -654,27 +671,7 @@ def main():
         best, skipped = select_signal(india_hits, broker, top_n=3)
 
         if best:
-            symbol = best["symbol"]
-            price = best["price"]
-            rsi = best.get("rsi", 0)
-            setups = best.get("setups", [])
-            print("\nBest available signal: %s (scanner daily close Rs%.2f; RSI %s, setups: %s)"
-                  % (symbol, price, rsi, setups))
-
-            print("Checking news...")
-            news_out, news_ok, news_blocked = check_news(symbol)
-            print(news_out.strip())
-            if news_blocked:
-                print("Skipping %s: high-risk news catalyst today (earnings/halt/legal/risk)." % symbol)
-                log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "symbol": symbol,
-                             "status": "news_blocked"}
-                os.makedirs("trader/state", exist_ok=True)
-                with open("trader/state/auto.json", "a") as f:
-                    f.write(json.dumps(log_entry) + "\n")
-                time.sleep(INTERVAL)
-                continue
-
-            # Nifty 50 intraday regime gate: block longs in a bear regime.
+            # Compute Nifty 50 regime once; shared across candidates.
             nifty_reg = None
             if nifty_regime and fetch_nifty_bars:
                 try:
@@ -682,74 +679,121 @@ def main():
                     nifty_reg = nifty_regime(nifty_bars, nifty_meta)
                     print("Nifty 50 regime: %s (intraday %+.2f%%, above VWAP: %s)"
                           % (nifty_reg["regime"], nifty_reg["pct_chg"], nifty_reg["above_vwap"]))
-                    if nifty_reg["regime"] == "BEAR_REGIME":
-                        print("Skipping %s: Nifty 50 in BEAR_REGIME (below VWAP and down %+.2f%%)."
-                              % (symbol, nifty_reg["pct_chg"]))
-                        log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "symbol": symbol,
-                                     "status": "bear_regime_blocked"}
-                        os.makedirs("trader/state", exist_ok=True)
-                        with open("trader/state/auto.json", "a") as f:
-                            f.write(json.dumps(log_entry) + "\n")
-                        time.sleep(INTERVAL)
-                        continue
                 except Exception as e:
                     print("Could not determine Nifty 50 regime; proceeding without regime gate: %s: %s"
                           % (type(e).__name__, e))
 
-            signal_price = price
-            try:
-                price = refresh_signal_price(symbol, broker)
-            except Exception as e:
-                print("Could not get a fresh %s price for %s; skipping this cycle: %s: %s"
-                      % (broker, symbol, type(e).__name__, e))
-                log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "symbol": symbol,
-                             "status": "live_price_check_failed"}
-                os.makedirs("trader/state", exist_ok=True)
-                with open("trader/state/auto.json", "a") as f:
-                    f.write(json.dumps(log_entry) + "\n")
-                time.sleep(INTERVAL)
-                continue
+            # Start with the candidate already vetted by select_signal (orders/cooldown).
+            # When a post-selection check skips it, fall through to the next ranked hit.
+            candidates = [best] + [c for c in ranked[:10] if c is not best]
+            traded = False
+            for candidate in candidates:
+                symbol = candidate["symbol"]
+                if candidate is not best:
+                    # Re-vet subsequent candidates for orders/cooldown.
+                    if is_symbol_traded_today(symbol):
+                        print("Skipping %s: already traded today (same-day cooldown)." % symbol)
+                        continue
+                    try:
+                        active, reason = has_in_progress_order(symbol, broker)
+                    except Exception as e:
+                        print("Could not verify existing %s orders/positions for %s; trying next signal: %s: %s"
+                              % (broker, symbol, type(e).__name__, e))
+                        continue
+                    if active:
+                        print("Skipping %s: %s already exists." % (symbol, reason))
+                        continue
 
-            # Anti-chase price-drift guard vs scanner daily close signal price.
-            try:
-                drift_pct = (price / signal_price - 1) * 100.0
-            except (TypeError, ZeroDivisionError):
-                drift_pct = 0.0
-            if drift_pct > PRICE_DRIFT_MAX_UP:
-                print("Skipping %s: price drift +%.2f%% above signal Rs%.2f (spike already extended)."
-                      % (symbol, drift_pct, signal_price))
-                log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "symbol": symbol,
-                             "status": "price_drift_skipped"}
-                os.makedirs("trader/state", exist_ok=True)
-                with open("trader/state/auto.json", "a") as f:
-                    f.write(json.dumps(log_entry) + "\n")
-                time.sleep(INTERVAL)
-                continue
-            if drift_pct < PRICE_DRIFT_MAX_DOWN:
-                print("Skipping %s: price drift %.2f%% below signal Rs%.2f (setup failing)."
-                      % (symbol, drift_pct, signal_price))
-                log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "symbol": symbol,
-                             "status": "price_drift_skipped"}
-                os.makedirs("trader/state", exist_ok=True)
-                with open("trader/state/auto.json", "a") as f:
-                    f.write(json.dumps(log_entry) + "\n")
-                time.sleep(INTERVAL)
-                continue
-            print("Scanner daily close: Rs%.2f; current %s LTP: Rs%.2f (drift %+.2f%%). Using LTP for plan and sizing."
-                  % (signal_price, broker, price, drift_pct))
+                price = candidate["price"]
+                rsi = candidate.get("rsi", 0)
+                setups = candidate.get("setups", [])
+                print("\nBest available signal: %s (scanner daily close Rs%.2f; RSI %s, setups: %s)"
+                      % (symbol, price, rsi, setups))
 
-            # Relative strength filter: stock must outperform Nifty 50 by at least +0.3%.
-            if nifty_reg and passes_relative_strength:
-                if not passes_relative_strength(drift_pct, nifty_reg["pct_chg"]):
-                    print("Skipping %s: no relative strength (stock %+.2f%% vs Nifty %+.2f%%, need +%.2f%%)."
-                          % (symbol, drift_pct, nifty_reg["pct_chg"], RELATIVE_STRENGTH_PCT))
+                print("Checking news...")
+                news_out, news_ok, news_blocked = check_news(symbol)
+                print(news_out.strip())
+                if news_blocked:
+                    print("Skipping %s: high-risk news catalyst today (earnings/halt/legal/risk)." % symbol)
                     log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "symbol": symbol,
-                                 "status": "relative_strength_blocked"}
+                                 "status": "news_blocked"}
                     os.makedirs("trader/state", exist_ok=True)
                     with open("trader/state/auto.json", "a") as f:
                         f.write(json.dumps(log_entry) + "\n")
-                    time.sleep(INTERVAL)
                     continue
+
+                if nifty_reg and nifty_reg["regime"] == "BEAR_REGIME":
+                    print("Skipping %s: Nifty 50 in BEAR_REGIME (below VWAP and down %+.2f%%)."
+                          % (symbol, nifty_reg["pct_chg"]))
+                    log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "symbol": symbol,
+                                 "status": "bear_regime_blocked"}
+                    os.makedirs("trader/state", exist_ok=True)
+                    with open("trader/state/auto.json", "a") as f:
+                        f.write(json.dumps(log_entry) + "\n")
+                    continue
+
+                signal_price = price
+                try:
+                    price = refresh_signal_price(symbol, broker)
+                except Exception as e:
+                    print("Could not get a fresh %s price for %s; trying next signal: %s: %s"
+                          % (broker, symbol, type(e).__name__, e))
+                    log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "symbol": symbol,
+                                 "status": "live_price_check_failed"}
+                    os.makedirs("trader/state", exist_ok=True)
+                    with open("trader/state/auto.json", "a") as f:
+                        f.write(json.dumps(log_entry) + "\n")
+                    continue
+
+                try:
+                    drift_pct = (price / signal_price - 1) * 100.0
+                except (TypeError, ZeroDivisionError):
+                    drift_pct = 0.0
+                if drift_pct > _price_drift_max_up():
+                    print("Skipping %s: price drift +%.2f%% above signal Rs%.2f (spike already extended)."
+                          % (symbol, drift_pct, signal_price))
+                    log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "symbol": symbol,
+                                 "status": "price_drift_skipped"}
+                    os.makedirs("trader/state", exist_ok=True)
+                    with open("trader/state/auto.json", "a") as f:
+                        f.write(json.dumps(log_entry) + "\n")
+                    continue
+                if drift_pct < _price_drift_max_down():
+                    print("Skipping %s: price drift %.2f%% below signal Rs%.2f (setup failing)."
+                          % (symbol, drift_pct, signal_price))
+                    log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "symbol": symbol,
+                                 "status": "price_drift_skipped"}
+                    os.makedirs("trader/state", exist_ok=True)
+                    with open("trader/state/auto.json", "a") as f:
+                        f.write(json.dumps(log_entry) + "\n")
+                    continue
+                print("Scanner daily close: Rs%.2f; current %s LTP: Rs%.2f (drift %+.2f%%). Using LTP for plan and sizing."
+                      % (signal_price, broker, price, drift_pct))
+
+                if nifty_reg and passes_relative_strength:
+                    if not passes_relative_strength(drift_pct, nifty_reg["pct_chg"]):
+                        print("Skipping %s: no relative strength (stock %+.2f%% vs Nifty %+.2f%%, need +%.2f%%)."
+                              % (symbol, drift_pct, nifty_reg["pct_chg"], RELATIVE_STRENGTH_PCT))
+                        log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "symbol": symbol,
+                                     "status": "relative_strength_blocked"}
+                        os.makedirs("trader/state", exist_ok=True)
+                        with open("trader/state/auto.json", "a") as f:
+                            f.write(json.dumps(log_entry) + "\n")
+                        continue
+
+                # All pre-trade checks passed for this candidate.
+                traded = True
+                break
+
+            if not traded:
+                log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "status": "top_signals_unavailable",
+                             "skipped": skipped}
+                os.makedirs("trader/state", exist_ok=True)
+                with open("trader/state/auto.json", "a") as f:
+                    f.write(json.dumps(log_entry) + "\n")
+                print(f"Sleeping {INTERVAL}s...")
+                time.sleep(INTERVAL)
+                continue
 
             print("Creating exit plan...")
             plan_ok, plan_out = create_plan(symbol, price)
