@@ -475,11 +475,32 @@ def check_news(symbol):
         blocked = False
     return result.stdout, result.returncode == 0, blocked
 
+def run_entry_check(symbol, price, setups):
+    """Run trader-entry/entry.py check for intraday VWAP/EMA confirmation.
+
+    Returns (ok, message, status) where ok is True when the setup triggered.
+    status is one of: triggered, waiting, expired, no-data, error.
+    """
+    setup = "intraday_momentum" if setups and any(s in setups for s in MOMENTUM_SETUPS) else "orb"
+    cmd = (f"{PYTHON} {SKILL_DIR}/trader-entry/entry.py check {symbol} "
+           f"--setup {setup} --interval 5m --min-volume-x 1.2 --require-vwap "
+           f"--write trader/entry.json --json")
+    result = run(cmd)
+    try:
+        doc = json.loads(result.stdout)
+        status = doc.get("status", "error")
+        trigger = doc.get("trigger") or {}
+        if status == "triggered":
+            return True, "entry triggered at %s" % trigger.get("price", price), status
+        return False, doc.get("reason", "entry not triggered"), status
+    except Exception:
+        return False, "entry check failed: %s" % result.stderr.strip()[:200], "error"
+
+
 def create_plan(symbol, entry_price):
-    """Create exit plan via trader-exit."""
-    # Use a simple percentage stop (1% below entry) and 1R target
+    """Create exit plan via trader-exit, using the confirmed entry.json if present."""
     stop_price = round(entry_price * 0.99, 2)
-    cmd = f"{PYTHON} {SKILL_DIR}/trader-exit/exit.py plan --symbol {symbol} --entry {entry_price} --stop price:{stop_price} --target 1R --write trader/plan.json"
+    cmd = f"{PYTHON} {SKILL_DIR}/trader-exit/exit.py plan --symbol {symbol} --entry {entry_price} --stop price:{stop_price} --target 1R --write trader/plan.json --from trader/entry.json"
     result = run(cmd)
     return result.returncode == 0, result.stdout
 
@@ -780,6 +801,17 @@ def main():
                         with open("trader/state/auto.json", "a") as f:
                             f.write(json.dumps(log_entry) + "\n")
                         continue
+
+                # Intraday 5-minute VWAP & structure confirmation before entry.
+                entry_ok, entry_out, entry_status = run_entry_check(symbol, price, setups)
+                if not entry_ok:
+                    print("Skipping %s: entry not triggered (%s)." % (symbol, entry_status))
+                    log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "symbol": symbol,
+                                 "status": "entry_not_triggered", "entry_status": entry_status}
+                    os.makedirs("trader/state", exist_ok=True)
+                    with open("trader/state/auto.json", "a") as f:
+                        f.write(json.dumps(log_entry) + "\n")
+                    continue
 
                 # All pre-trade checks passed for this candidate.
                 traded = True

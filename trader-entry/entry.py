@@ -373,17 +373,45 @@ def r2(x):
     return None if x is None else round(float(x), 2) + 0.0   # + 0.0 turns -0.0 into 0.0
 
 
+def ema(values, period):
+    """Exponential moving average (oldest first), aligned to values."""
+    if not values:
+        return []
+    k = 2.0 / (period + 1.0)
+    out = [float(values[0])]
+    for v in values[1:]:
+        out.append(out[-1] * (1 - k) + v * k)
+    return out
+
+
+def vwap(bars):
+    """Session-anchored VWAP (typical price * volume / volume) over closed bars."""
+    tp_vol = 0.0
+    vol = 0.0
+    for b in bars:
+        tp = (b["h"] + b["l"] + b["c"]) / 3.0
+        tp_vol += tp * b["v"]
+        vol += b["v"]
+    return tp_vol / vol if vol > 0 else None
+
+
 def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=None,
-             min_volume_x=None, cfg=None):
-    """Pure function: the setup's status at now_utc from one session's bars."""
+             min_volume_x=None, cfg=None, require_vwap=False):
+    """Pure function: the setup's status at now_utc from one session's bars.
+
+    With require_vwap=True (intraday_momentum setup), the trigger also needs
+    VWAP/EMA confluence: close > VWAP, close > 20 EMA, 9 EMA > 20 EMA,
+    bullish close strength (top 35% of range), volume >= min_volume_x of the
+    session average, and price within 1.8% of VWAP.
+    """
     cfg = cfg or dict(DEFAULTS)
     if interval not in INTERVALS:
         raise EntryError("--interval is 5m or 1m")
     step = INTERVALS[interval]
     if or_minutes <= 0 or (or_minutes * 60) % step:
         raise EntryError("--or-minutes must be a whole number of %s bars" % interval)
-    if setup not in ("orb", "level"):
-        raise EntryError("--setup is orb or level")
+    if setup not in ("orb", "level", "intraday_momentum"):
+        raise EntryError("--setup is orb, level or intraday_momentum")
     if setup == "level" and level is None:
         raise EntryError("--setup level needs --level PRICE (for example a 20-day high)")
     n_or = or_minutes * 60 // step
@@ -452,7 +480,7 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
         res["opening_range"] = {"high": r2(max(b["h"] for b in or_bars)), "low": r2(min(b["l"] for b in or_bars)),
                                 "minutes": or_minutes, "bars": len(or_bars), "of": n_or,
                                 "complete": local >= or_end, "avg_volume": int(round(avg_vol))}
-    if setup == "orb":
+    if setup in ("orb", "intraday_momentum"):
         if local < or_end:
             res.update(phase="forming", reason="%d of %d range bars closed; the range is set at %s" % (
                 len(or_bars), n_or, short(or_end)))
@@ -465,7 +493,7 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
         lvl = float(level)
     res["level"] = r2(lvl)
 
-    first_slot = n_or if setup == "orb" else 0
+    first_slot = n_or if setup in ("orb", "intraday_momentum") else 0
     trig, thin = None, []
     for b in bars:
         if b["slot"] < first_slot or b["end"] < before or b["end"] > cutoff:
@@ -483,6 +511,58 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
                        "vs_level_pct": r2(100.0 * (last["c"] / lvl - 1))}
 
     if trig:
+        # --- VWAP / EMA confluence for intraday_momentum (or --require-vwap) ---
+        if require_vwap or setup == "intraday_momentum":
+            closes = [b["c"] for b in bars]
+            vwap_v = vwap(bars)
+            e9 = ema(closes, 9)
+            e20 = ema(closes, 20)
+            e9_v = e9[-1] if e9 else None
+            e20_v = e20[-1] if e20 else None
+            res["vwap"] = r2(vwap_v) if vwap_v is not None else None
+            res["ema9"] = r2(e9_v) if e9_v is not None else None
+            res["ema20"] = r2(e20_v) if e20_v is not None else None
+
+            # Session average volume (all closed bars) for the volume-x check.
+            sess_avg_vol = (sum(b["v"] for b in bars) / float(len(bars))) if bars else None
+            res["session_avg_volume"] = int(round(sess_avg_vol)) if sess_avg_vol else None
+
+            close = trig["c"]
+            high = trig["h"]
+            low = trig["l"]
+            rng = high - low
+            close_pct = ((close - low) / rng) if rng > 0 else 0.5
+            vol_x = (trig["v"] / sess_avg_vol) if sess_avg_vol else None
+            res["volume_x"] = r2(vol_x) if vol_x is not None else None
+            res["close_strength"] = r2(close_pct)
+            res["vwap_extension_pct"] = r2(100.0 * (close / vwap_v - 1)) if vwap_v else None
+
+            vwap_ok = vwap_v is not None and close > vwap_v
+            ema20_ok = e20_v is not None and close > e20_v
+            ema_slope_ok = e9_v is not None and e20_v is not None and e9_v > e20_v
+            close_strength_ok = close_pct >= 0.35
+            vol_ok = (min_volume_x is None or vol_x is None or vol_x >= min_volume_x)
+            not_overextended = (vwap_v is None or (close - vwap_v) / vwap_v <= 0.018)
+
+            if not (vwap_ok and ema20_ok and ema_slope_ok and close_strength_ok and vol_ok and not_overextended):
+                reasons = []
+                if not vwap_ok:
+                    reasons.append("close Rs%.2f not above VWAP Rs%.2f" % (close, vwap_v))
+                if not ema20_ok:
+                    reasons.append("close Rs%.2f not above 20 EMA Rs%.2f" % (close, e20_v))
+                if not ema_slope_ok:
+                    reasons.append("9 EMA not above 20 EMA")
+                if not close_strength_ok:
+                    reasons.append("close strength %.2f under 0.35 (upper wick)" % close_pct)
+                if not vol_ok:
+                    reasons.append("volume %.2fx under %.2fx" % (vol_x, min_volume_x))
+                if not not_overextended:
+                    reasons.append("overextended %.2f%% above VWAP (limit 1.8%%)" % res["vwap_extension_pct"])
+                res.update(status="waiting", phase="open",
+                           reason="intraday_momentum not confirmed: " + "; ".join(reasons))
+                res["trigger"] = None
+                return res
+
         vx = (trig["v"] / avg_vol) if avg_vol else None
         res.update(status="triggered", phase="open" if local < close_dt else "after-close",
                    reason="the %s bar closed above %s" % (short(trig["et"]), "the range high" if setup == "orb" else "the level"))
@@ -497,7 +577,7 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
     if not bars:
         res.update(status="no-data", phase="open", reason="Yahoo sent no bars for %s yet" % day.isoformat())
         return res
-    what = "close above the range high Rs%.2f" % lvl if setup == "orb" else "close above Rs%.2f" % lvl
+    what = "close above the range high Rs%.2f" % lvl if setup in ("orb", "intraday_momentum") else "close above Rs%.2f" % lvl
     if local >= cutoff and not (pending and pending["end"] <= cutoff):
         res.update(status="expired", phase="after-close" if local >= close_dt else "after-cutoff",
                    reason="no %s by %s, the last time for a new entry" % (
@@ -755,7 +835,8 @@ def _opts(a, cfg):
     if a.level is not None and a.level <= 0:
         raise EntryError("--level must be a price above 0")
     return {"setup": a.setup, "or_minutes": a.or_minutes, "interval": a.interval, "level": a.level,
-            "min_volume_x": a.min_volume_x, "cfg": cfg}
+            "min_volume_x": a.min_volume_x, "cfg": cfg,
+            "require_vwap": bool(a.require_vwap or a.setup == "intraday_momentum")}
 
 
 def _load(a, sym, now):
@@ -880,11 +961,15 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd")
 
     def common(p):
-        p.add_argument("--setup", choices=["orb", "level"], default="orb")
+        p.add_argument("--setup", choices=["orb", "level", "intraday_momentum"], default="orb",
+                       help="setup: orb (opening-range breakout), level (close above --level), "
+                            "or intraday_momentum (VWAP/EMA confluence on 5m bars)")
         p.add_argument("--or-minutes", type=int, default=15, help="opening range length (default 15)")
         p.add_argument("--interval", choices=["5m", "1m"], default="5m")
         p.add_argument("--level", type=float, help="the price to close above (--setup level)")
-        p.add_argument("--min-volume-x", type=float, help="trigger bar volume vs the range bars' average")
+        p.add_argument("--min-volume-x", type=float, help="trigger bar volume vs the session average")
+        p.add_argument("--require-vwap", action="store_true",
+                       help="also require VWAP/EMA confluence (implied by --setup intraday_momentum)")
         p.add_argument("--side", default="buy", choices=["buy", "long", "sell", "short"], help="v2: buy only")
         p.add_argument("--now", help='pretend it is this IST time, e.g. "2026-10-19 10:15"')
         p.add_argument("--offline", metavar="PATH", help="saved Yahoo chart JSON (.json/.json.gz) or a folder")

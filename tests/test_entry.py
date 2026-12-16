@@ -383,6 +383,113 @@ def live_provider(d, lag_until=None, calls=None):
     return provider
 
 
+class VWAPEMATests(unittest.TestCase):
+    """Intraday VWAP / EMA confluence (intraday_momentum setup)."""
+
+    def _bars(self, closes, volumes=None, highs=None, lows=None, start="2026-10-19 09:15"):
+        """Build a Yahoo v8 chart dict with 5-minute bars from `start` (IST wall-clock)."""
+        # start is IST wall-clock; convert to UTC seconds since epoch
+        t0_ist = DT.strptime(start, "%Y-%m-%d %H:%M")
+        t0_utc = t0_ist - datetime.timedelta(hours=5, minutes=30)
+        volumes = volumes or [100000] * len(closes)
+        highs = highs or [c + 0.5 for c in closes]
+        lows = lows or [c - 0.5 for c in closes]
+        t = [int((t0_utc + datetime.timedelta(minutes=5 * i) - DT(1970, 1, 1)).total_seconds())
+             for i in range(len(closes))]
+        # data_time after the last bar closes so all bars count as settled
+        data_time = t[-1] + 300
+        return {"chart": {"result": [{"meta": {"symbol": "TEST", "dataGranularity": "5m",
+                                              "regularMarketTime": data_time, "previousClose": closes[0]},
+                                      "indicators": {"quote": [{"open": closes, "high": highs,
+                                                                "low": lows, "close": closes,
+                                                                "volume": volumes}]},
+                                      "timestamp": t}]}}
+
+    def _evaluate(self, closes, volumes=None, highs=None, lows=None, now="2026-10-19 10:00",
+                  min_volume_x=1.2, setup="intraday_momentum"):
+        d = self._bars(closes, volumes, highs, lows)
+        now_utc = entry.parse_now(now)
+        return entry.evaluate(chart(d), now_utc, setup=setup, interval="5m",
+                              min_volume_x=min_volume_x, require_vwap=True)
+
+    def test_valid_intraday_momentum_trigger(self):
+        # 9 bars (09:15-10:00). Opening range bars (first 3) at 100k volume,
+        # last bar at 150k (1.5x opening-range average). All under level 100.5
+        # except the last which closes above and passes VWAP/EMA confluence.
+        closes = [100.0] * 8 + [101.0]
+        volumes = [100000] * 8 + [150000]
+        highs = [100.5] * 8 + [101.5]
+        lows = [99.5] * 8 + [100.5]
+        r = self._evaluate(closes, volumes, highs, lows, now="2026-10-19 10:00")
+        self.assertEqual(r["status"], "triggered", r.get("reason"))
+        self.assertIsNotNone(r["vwap"])
+        self.assertIsNotNone(r["ema9"])
+        self.assertIsNotNone(r["ema20"])
+        self.assertGreaterEqual(r["close_strength"], 0.35)
+        self.assertLessEqual(abs(r["vwap_extension_pct"]), 1.8)
+
+    def test_close_below_vwap_rejected(self):
+        # Close above level but below VWAP: rejected.
+        # Range bars (first 3) at ~100, middle bars at ~110 push VWAP above the last close.
+        closes = [100.0, 100.0, 100.0, 110.0, 110.0, 110.0, 110.0, 110.0, 101.0]
+        volumes = [1000] * 8 + [150000]
+        highs = [100.5, 100.5, 100.5, 110.5, 110.5, 110.5, 110.5, 110.5, 101.5]
+        lows = [99.5, 99.5, 99.5, 109.5, 109.5, 109.5, 109.5, 109.5, 100.5]
+        r = self._evaluate(closes, volumes, highs, lows, now="2026-10-19 10:00")
+        self.assertEqual(r["status"], "waiting", r.get("trigger"))
+        self.assertIn("not above VWAP", r["reason"])
+
+    def test_close_below_20_ema_rejected(self):
+        # Close above level but below 20 EMA: rejected (downtrend into the level)
+        closes = [100.0, 100.0, 100.0, 109.0, 108.5, 108.0, 107.5, 107.0, 100.6]
+        volumes = [100000] * 8 + [150000]
+        highs = [c + 0.5 for c in closes]
+        lows = [c - 0.5 for c in closes]
+        r = self._evaluate(closes, volumes, highs, lows, now="2026-10-19 10:00")
+        self.assertEqual(r["status"], "waiting", r.get("trigger"))
+        self.assertIn("not above 20 EMA", r["reason"])
+
+    def test_upper_wick_rejected(self):
+        # Close above level but in bottom 35% of range (upper wick): rejected
+        closes = [100.0] * 8 + [100.6]
+        volumes = [100000] * 8 + [150000]
+        highs = [100.5] * 8 + [105.0]   # big upper wick
+        lows = [99.5] * 8 + [100.0]
+        r = self._evaluate(closes, volumes, highs, lows, now="2026-10-19 10:00")
+        self.assertEqual(r["status"], "waiting", r.get("trigger"))
+        self.assertIn("close strength", r["reason"])
+
+    def test_volume_under_1_2x_rejected(self):
+        # Volume below 1.2x session average: rejected
+        closes = [100.0] * 8 + [105.0]
+        volumes = [200000] * 8 + [100000]  # last bar volume well under average
+        highs = [100.5] * 8 + [105.5]
+        lows = [99.5] * 8 + [104.5]
+        r = self._evaluate(closes, volumes, highs, lows, now="2026-10-19 10:00", min_volume_x=1.2)
+        self.assertEqual(r["status"], "waiting", r.get("trigger"))
+        self.assertIn("volume", r["reason"])
+
+    def test_overextended_above_vwap_rejected(self):
+        # Close above level but more than 1.8% above VWAP: rejected
+        closes = [100.0] * 8 + [103.0]
+        volumes = [100000] * 8 + [150000]
+        highs = [100.5] * 8 + [103.5]
+        lows = [99.5] * 8 + [102.5]
+        r = self._evaluate(closes, volumes, highs, lows, now="2026-10-19 10:00")
+        self.assertEqual(r["status"], "waiting", r.get("trigger"))
+        self.assertIn("overextended", r["reason"])
+
+    def test_9_ema_under_20_ema_rejected(self):
+        # Close above level but 9 EMA below 20 EMA (downtrend): rejected
+        closes = [110.0, 109.5, 109.0, 108.5, 108.0, 107.5, 107.0, 106.5, 111.0]
+        volumes = [100000] * 8 + [150000]
+        highs = [c + 0.5 for c in closes]
+        lows = [c - 0.5 for c in closes]
+        r = self._evaluate(closes, volumes, highs, lows, now="2026-10-19 10:00")
+        self.assertEqual(r["status"], "waiting", r.get("trigger"))
+        self.assertIn("9 EMA not above 20 EMA", r["reason"])
+
+
 class Watch(unittest.TestCase):
     OPTS = {"setup": "orb", "or_minutes": 15, "interval": "5m", "level": None, "min_volume_x": None, "cfg": None}
 

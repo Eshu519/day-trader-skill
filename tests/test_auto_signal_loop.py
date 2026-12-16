@@ -547,6 +547,7 @@ class MegabullOrderFlowTests(unittest.TestCase):
                 ("is_entry_window_open", True),
                 ("is_symbol_traded_today", False),
                 ("load_traded_today", []),
+                ("run_entry_check", (True, "triggered", "triggered")),
                 ("load_connector", connector),
                 ("record_broker_result", (True, "")),
             ):
