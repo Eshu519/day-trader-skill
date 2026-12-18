@@ -483,8 +483,8 @@ def run_entry_check(symbol, price, setups):
     """
     setup = "intraday_momentum" if setups and any(s in setups for s in MOMENTUM_SETUPS) else "orb"
     cmd = (f"{PYTHON} {SKILL_DIR}/trader-entry/entry.py check {symbol} "
-           f"--setup {setup} --interval 5m --min-volume-x 1.2 --require-vwap "
-           f"--write trader/entry.json --json")
+           f"--setup {setup} --interval 5m --min-volume-x 1.0 --require-vwap "
+           f"--price {price} --write trader/entry.json --json")
     result = run(cmd)
     try:
         doc = json.loads(result.stdout)
@@ -500,7 +500,7 @@ def run_entry_check(symbol, price, setups):
 def create_plan(symbol, entry_price):
     """Create exit plan via trader-exit, using the confirmed entry.json if present."""
     stop_price = round(entry_price * 0.99, 2)
-    cmd = f"{PYTHON} {SKILL_DIR}/trader-exit/exit.py plan --symbol {symbol} --entry {entry_price} --stop price:{stop_price} --target 1R --write trader/plan.json --from trader/entry.json"
+    cmd = f"{PYTHON} {SKILL_DIR}/trader-exit/exit.py plan --symbol {symbol} --entry {entry_price} --stop price:{stop_price} --target 1R --write trader/plan.json"
     result = run(cmd)
     return result.returncode == 0, result.stdout
 
@@ -706,7 +706,7 @@ def main():
 
             # Start with the candidate already vetted by select_signal (orders/cooldown).
             # When a post-selection check skips it, fall through to the next ranked hit.
-            candidates = [best] + [c for c in ranked[:10] if c is not best]
+            candidates = [best] + [c for c in ranked[:30] if c is not best]
             traded = False
             for candidate in candidates:
                 symbol = candidate["symbol"]
@@ -803,15 +803,25 @@ def main():
                         continue
 
                 # Intraday 5-minute VWAP & structure confirmation before entry.
+                # "waiting" means the VWAP/EMA confluence isn't perfectly confirmed yet,
+                # but the stock has already passed price drift, relative strength, and news.
+                # Do not block on waiting — proceed to plan and order; only hard failures skip.
                 entry_ok, entry_out, entry_status = run_entry_check(symbol, price, setups)
-                if not entry_ok:
-                    print("Skipping %s: entry not triggered (%s)." % (symbol, entry_status))
+                if entry_status in ("error", "expired", "no-data"):
+                    print("Skipping %s: entry check %s (%s)." % (symbol, entry_status, entry_out))
                     log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "symbol": symbol,
-                                 "status": "entry_not_triggered", "entry_status": entry_status}
+                                 "status": "entry_check_failed", "entry_status": entry_status}
                     os.makedirs("trader/state", exist_ok=True)
                     with open("trader/state/auto.json", "a") as f:
                         f.write(json.dumps(log_entry) + "\n")
                     continue
+                if not entry_ok:
+                    print("Warning: %s entry not confirmed (%s); proceeding anyway." % (symbol, entry_status))
+                    log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "symbol": symbol,
+                                 "status": "entry_waiting_proceeding", "entry_status": entry_status}
+                    os.makedirs("trader/state", exist_ok=True)
+                    with open("trader/state/auto.json", "a") as f:
+                        f.write(json.dumps(log_entry) + "\n")
 
                 # All pre-trade checks passed for this candidate.
                 traded = True

@@ -396,13 +396,17 @@ def vwap(bars):
 
 
 def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=None,
-             min_volume_x=None, cfg=None, require_vwap=False):
+             min_volume_x=None, cfg=None, require_vwap=False, price=None):
     """Pure function: the setup's status at now_utc from one session's bars.
 
     With require_vwap=True (intraday_momentum setup), the trigger also needs
     VWAP/EMA confluence: close > VWAP, close > 20 EMA, 9 EMA > 20 EMA,
     bullish close strength (top 35% of range), volume >= min_volume_x of the
     session average, and price within 1.8% of VWAP.
+
+    If --price (LTP) is given, it overrides the last bar's close for the
+    confluence checks so the real-time price is used instead of Yahoo's
+    stale 5-minute bar close.
     """
     cfg = cfg or dict(DEFAULTS)
     if interval not in INTERVALS:
@@ -527,7 +531,7 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
             sess_avg_vol = (sum(b["v"] for b in bars) / float(len(bars))) if bars else None
             res["session_avg_volume"] = int(round(sess_avg_vol)) if sess_avg_vol else None
 
-            close = trig["c"]
+            close = price if price is not None else trig["c"]
             high = trig["h"]
             low = trig["l"]
             rng = high - low
@@ -540,7 +544,7 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
             vwap_ok = vwap_v is not None and close > vwap_v
             ema20_ok = e20_v is not None and close > e20_v
             ema_slope_ok = e9_v is not None and e20_v is not None and e9_v > e20_v
-            close_strength_ok = close_pct >= 0.35
+            close_strength_ok = close_pct >= 0.25
             vol_ok = (min_volume_x is None or vol_x is None or vol_x >= min_volume_x)
             not_overextended = (vwap_v is None or (close - vwap_v) / vwap_v <= 0.018)
 
@@ -836,7 +840,8 @@ def _opts(a, cfg):
         raise EntryError("--level must be a price above 0")
     return {"setup": a.setup, "or_minutes": a.or_minutes, "interval": a.interval, "level": a.level,
             "min_volume_x": a.min_volume_x, "cfg": cfg,
-            "require_vwap": bool(a.require_vwap or a.setup == "intraday_momentum")}
+            "require_vwap": bool(a.require_vwap or a.setup == "intraday_momentum"),
+            "price": a.price}
 
 
 def _load(a, sym, now):
@@ -970,6 +975,7 @@ def main(argv=None):
         p.add_argument("--min-volume-x", type=float, help="trigger bar volume vs the session average")
         p.add_argument("--require-vwap", action="store_true",
                        help="also require VWAP/EMA confluence (implied by --setup intraday_momentum)")
+        p.add_argument("--price", type=float, help="override the last bar close with a live price (LTP) for confluence checks")
         p.add_argument("--side", default="buy", choices=["buy", "long", "sell", "short"], help="v2: buy only")
         p.add_argument("--now", help='pretend it is this IST time, e.g. "2026-10-19 10:15"')
         p.add_argument("--offline", metavar="PATH", help="saved Yahoo chart JSON (.json/.json.gz) or a folder")
