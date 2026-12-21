@@ -498,9 +498,19 @@ def run_entry_check(symbol, price, setups):
 
 
 def create_plan(symbol, entry_price):
-    """Create exit plan via trader-exit, using the confirmed entry.json if present."""
-    stop_price = round(entry_price * 0.99, 2)
-    cmd = f"{PYTHON} {SKILL_DIR}/trader-exit/exit.py plan --symbol {symbol} --entry {entry_price} --stop price:{stop_price} --target 1R --write trader/plan.json"
+    """Create exit plan via trader-exit: ATR stop, 2R target, flat by 15:10 IST.
+
+    Uses the confirmed trader/entry.json. Falls back to a 1.5% percentage stop
+    only when intraday bars are unavailable for the ATR stop.
+    """
+    cmd = (f"{PYTHON} {SKILL_DIR}/trader-exit/exit.py plan --from trader/entry.json "
+           f"--stop atr:1.5 --target 2R --flat-by 15:10 --write trader/plan.json")
+    result = run(cmd)
+    if result.returncode == 0:
+        return True, result.stdout
+    # Intraday bars unavailable: fall back to a percentage stop.
+    cmd = (f"{PYTHON} {SKILL_DIR}/trader-exit/exit.py plan --from trader/entry.json "
+           f"--stop pct:1.5 --target 2R --flat-by 15:10 --write trader/plan.json")
     result = run(cmd)
     return result.returncode == 0, result.stdout
 
@@ -671,6 +681,195 @@ def record_broker_result(success, broker_id, filled_qty=0, filled_price=0):
     result = run(cmd)
     return result.returncode == 0, result.stdout
 
+def manage_open_positions(broker):
+    """Check open positions at the start of every cycle:
+    - Trail the stop to breakeven + 0.15% once unrealized profit >= 1.0R.
+    - Flatten all MIS positions at/after 15:10 IST (avoid Groww 15:15-15:20 penalty).
+    Manages positions from both trader/plan.json and live broker positions.
+    """
+    now_ist = current_ist_datetime()
+    print(f"Managing open positions at {now_ist.strftime('%H:%M')} IST...")
+
+    # 15:10 IST mandatory MIS square-off.
+    square_off_t = _ist_time(now_ist, 15, 10)
+    if now_ist >= square_off_t:
+        square_off_open_positions(broker)
+        return
+
+    # Gather symbols to manage: from plan.json first, then from live broker
+    # positions so positions opened in earlier cycles are still managed.
+    symbols = set()
+    plan = {}
+    plan_path = os.path.join(SKILL_DIR, "trader", "plan.json")
+    if os.path.exists(plan_path):
+        try:
+            with open(plan_path, "r") as f:
+                plan = json.load(f)
+        except Exception:
+            plan = {}
+    if plan.get("symbol"):
+        symbols.add(normalize_symbol(plan["symbol"]))
+
+    # Add any open broker positions not already covered by the plan.
+    try:
+        connector = load_connector(broker)
+        positions = connector.get_positions()
+    except Exception:
+        positions = []
+    pos_records = response_records(positions, ("positions", "position_list", "net_positions"),
+                                   "%s positions" % broker)
+    for rec in pos_records:
+        if position_is_open(rec):
+            sym = record_symbol(rec)
+            if sym:
+                symbols.add(sym)
+
+    if not symbols:
+        print("No open positions to manage.")
+        return
+
+    for symbol in sorted(symbols):
+        # Plan data for this symbol (entry, risk, stop order id, qty).
+        plan_symbol = plan.get("symbol") if normalize_symbol(plan.get("symbol")) == symbol else None
+        entry = None
+        risk = None
+        stop_order_id = None
+        stop_qty = 0
+        if plan_symbol:
+            entry = plan.get("entry")
+            risk = plan.get("risk_per_share")
+            for order in plan.get("orders", []):
+                if order.get("type") == "STOP_LOSS":
+                    stop_order_id = order.get("order_id")
+                    stop_qty = int(order.get("qty", 0) or 0)
+                    break
+
+        # Only manage while a position is open for this symbol.
+        try:
+            active, _ = has_in_progress_order(symbol, broker)
+        except Exception:
+            continue
+        if not active:
+            continue
+
+        # Live LTP for the open position.
+        try:
+            ltp = get_broker_ltp(symbol, broker)
+        except Exception:
+            continue
+
+        # 1.0R profit reached: trail the stop to breakeven + 0.15%
+        # (covers round-trip NSE charges) so a winning trade never turns
+        # into a loss. Needs entry + risk from the plan.
+        if entry is not None and risk is not None and stop_order_id and stop_qty:
+            entry = float(entry)
+            risk = float(risk)
+            if ltp >= entry + risk:
+                new_stop = entry * 1.0015
+                try:
+                    if broker == "groww":
+                        gw = load_connector("groww")
+                        gw.modify_order(stop_order_id, stop_qty, "LIMIT",
+                                        price=new_stop, trigger_price=new_stop)
+                    elif broker == "megabull":
+                        mb = load_connector("megabull")
+                        mb.modify_order(stop_order_id, {"symbol": symbol, "qty": stop_qty,
+                                                        "side": "SELL", "type": "LIMIT",
+                                                        "price": new_stop, "product": "MIS"})
+                    print(f"Trailed {symbol} stop to breakeven+0.15% = Rs{new_stop:.2f}"
+                          f" (LTP Rs{ltp:.2f}, >= 1.0R)")
+                except Exception as e:
+                    print(f"Failed to trail stop for {symbol}: {e}")
+        else:
+            print(f"Managing {symbol} at LTP Rs{ltp:.2f}: no plan data (entry/risk/stop order) "
+                  f"available for breakeven trail; will flatten at 15:10 IST.")
+
+
+def square_off_open_positions(broker):
+    """At/after 15:10 IST: cancel pending SL/TP orders and submit MARKET SELL flatten.
+    Gathers symbols from both plan.json and live broker positions.
+    """
+    now_ist = current_ist_datetime()
+    square_off_t = _ist_time(now_ist, 15, 10)
+
+    # Gather symbols from plan.json and live broker positions.
+    symbols = set()
+    plan = {}
+    plan_path = os.path.join(SKILL_DIR, "trader", "plan.json")
+    if os.path.exists(plan_path):
+        try:
+            with open(plan_path, "r") as f:
+                plan = json.load(f)
+        except Exception:
+            plan = {}
+    if plan.get("symbol"):
+        symbols.add(normalize_symbol(plan["symbol"]))
+
+    try:
+        connector = load_connector(broker)
+        positions = connector.get_positions()
+    except Exception:
+        positions = []
+    pos_records = response_records(positions, ("positions", "position_list", "net_positions"),
+                                   "%s positions" % broker)
+    for rec in pos_records:
+        if position_is_open(rec):
+            sym = record_symbol(rec)
+            if sym:
+                symbols.add(sym)
+
+    if not symbols:
+        print("No open positions to square off at 15:10 IST.")
+        return
+
+    for symbol in sorted(symbols):
+        # Plan data for this symbol (stop/tp order ids, entry qty).
+        plan_symbol = plan.get("symbol") if normalize_symbol(plan.get("symbol")) == symbol else None
+        stop_order_ids = []
+        target_order_ids = []
+        qty = 0
+        if plan_symbol:
+            for order in plan.get("orders", []):
+                otype = order.get("type")
+                oid = order.get("order_id")
+                if oid:
+                    if otype == "STOP_LOSS":
+                        stop_order_ids.append(oid)
+                    elif otype == "TAKE_PROFIT":
+                        target_order_ids.append(oid)
+                if otype == "ENTRY":
+                    qty = int(order.get("qty", 0) or 0)
+
+        # Cancel pending stop-loss and take-profit orders.
+        for order_id in stop_order_ids + target_order_ids:
+            try:
+                if broker == "groww":
+                    gw = load_connector("groww")
+                    gw.cancel_order(order_id)
+                elif broker == "megabull":
+                    mb = load_connector("megabull")
+                    mb.cancel_orders([order_id])
+                print(f"Cancelled {order_id} for {symbol} at 15:10 IST square-off.")
+            except Exception as e:
+                print(f"Failed to cancel order {order_id} for {symbol}: {e}")
+
+        # Flatten the MIS position with a MARKET SELL.
+        if qty:
+            try:
+                if broker == "groww":
+                    gw = load_connector("groww")
+                    gw.flatten_position(symbol, qty)
+                elif broker == "megabull":
+                    mb = load_connector("megabull")
+                    mb.place_order({"symbol": symbol, "qty": qty, "side": "SELL",
+                                    "type": "MARKET", "product": "MIS"})
+                print(f"15:10 IST square-off: MARKET SELL {qty} {symbol} via {broker}")
+            except Exception as e:
+                print(f"Failed to flatten {symbol} at 15:10 IST: {e}")
+        else:
+            print(f"No entry qty in plan for {symbol}; cannot flatten at 15:10 IST.")
+
+
 def main():
     while True:
         print(f"\n=== Auto-signal loop: {time.strftime('%Y-%m-%d %H:%M')} ===")
@@ -682,6 +881,13 @@ def main():
             print("Outside NSE market session (09:15-15:30 IST, Mon-Fri, non-holiday); sleeping.")
             time.sleep(INTERVAL)
             continue
+
+        broker = current_broker()
+        # Manage any open positions at the start of every cycle.
+        try:
+            manage_open_positions(broker)
+        except Exception as e:
+            print(f"Position management check failed: {type(e).__name__}: {e}")
 
         print("Scanning India universe...")
         india_hits = scan_universe("trader/universe_india.txt", limit=500)
@@ -957,6 +1163,18 @@ def main():
                         json.dump(plan_data, f, indent=2)
                 except Exception as e:
                     print(f"Warning: Could not update plan.json: {e}")
+
+                # Position management sub-loop: check every 60s while open.
+                # Trails stop to breakeven at 1.0R; flattens at 15:10 IST.
+                print(f"Managing open position for {symbol} (checks every 60s)...")
+                try:
+                    while True:
+                        manage_open_positions(broker)
+                        time.sleep(60)
+                except KeyboardInterrupt:
+                    raise
+                except Exception as e:
+                    print(f"Position management loop ended: {e}")
             else:
                 print(f"{broker} order failed: {order_out}")
                 record_broker_result(False, "")

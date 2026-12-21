@@ -63,8 +63,8 @@ class Math(unittest.TestCase):
         self.assertEqual((p["entry"], p["stop"], p["target"]), (Decimal("364.18"), Decimal("358.32"), Decimal("370.04")))
 
     def test_other_stops(self):
-        p = c(364.18, "or-low")
-        self.assertEqual((p["stop"], p["risk"], p["target"]), (Decimal("354.47"), Decimal("9.71"), Decimal("383.60")))
+        p = c(360.00, "or-low")                                     # risk 5.53 = 1.54% of 360, under 2.5%
+        self.assertEqual((p["stop"], p["risk"], p["target"]), (Decimal("354.47"), Decimal("5.53"), Decimal("371.06")))
         p = c(364.18, "price:358.329")
         self.assertEqual(p["stop"], Decimal("358.32"))              # rounds away from the entry
         p = c(364.18, "pct:1")
@@ -86,16 +86,16 @@ class Math(unittest.TestCase):
         cases = [("price:364.18", "2R", "at or above the entry"),
                  ("price:365", "2R", "at or above the entry"),
                  ("or-mid", "price:364", "at or below the entry"),
-                 ("price:364.01", "2R", "too tight to survive the spread"),
-                 ("pct:0.04", "2R", "too tight to survive the spread")]
+                 ("price:364.01", "2R", "too tight to survive NSE noise"),
+                 ("pct:0.04", "2R", "too tight to survive NSE noise")]
         for stop, target, why in cases:
             with self.assertRaises(exitp.PlanError) as cm:
                 c(364.18, stop, target)
             self.assertIn(why, str(cm.exception), stop)
-        # 0.05% of 364.18 is 0.182: a Rs0.19 risk is allowed, Rs0.18 is not
-        self.assertEqual(c(364.18, "price:363.99")["risk"], Decimal("0.19"))
+        # 0.6% of 364.18 is 2.185: a Rs2.19 risk is allowed, Rs2.18 is not
+        self.assertEqual(c(364.18, "price:361.99")["risk"], Decimal("2.19"))
         with self.assertRaises(exitp.PlanError):
-            c(364.18, "price:364.00")
+            c(364.18, "price:362.00")
         with self.assertRaises(exitp.PlanError):
             c(358.00, "or-mid")                                     # the midpoint is above this entry
         for bad in ("mid-ish", "pct:100", "price:0", "atr:-1"):
@@ -131,6 +131,31 @@ class Math(unittest.TestCase):
         all_bars = exitp.session_bars(ch, day, "5m")
         self.assertEqual(len(all_bars), 15)
         self.assertEqual(exitp.atr_of(all_bars)[1], 14)
+
+    def test_min_risk_guardrail_refuses_too_tight_stop(self):
+        # 0.6% of 364.18 = 2.185: a Rs2.18 risk is refused, Rs2.19 allowed.
+        with self.assertRaises(exitp.PlanError) as cm:
+            c(364.18, "price:362.00")   # risk = 2.18 < 2.185
+        self.assertIn("0.6%", str(cm.exception))
+        p = c(364.18, "price:361.99")   # risk = 2.19 >= 2.185
+        self.assertEqual(p["risk"], Decimal("2.19"))
+
+    def test_max_risk_guardrail_refuses_too_wide_stop(self):
+        # 2.5% of 364.18 = 9.1045: a Rs9.11 risk is refused, Rs9.10 allowed.
+        with self.assertRaises(exitp.PlanError) as cm:
+            c(364.18, "price:355.07")   # risk = 9.11 > 9.1045
+        self.assertIn("2.5%", str(cm.exception))
+        p = c(364.18, "price:355.08")   # risk = 9.10 <= 9.1045
+        self.assertEqual(p["risk"], Decimal("9.10"))
+
+    def test_atr_1_5_plus_2r_plan(self):
+        # ATR stop at 1.5x with a 2R target: risk must clear the 0.6% floor.
+        p = c(364.18, "atr:1.5", "2R", atr=3.2182, n=9)
+        self.assertEqual(p["stop"], Decimal("359.35"))
+        self.assertEqual(p["risk"], Decimal("4.83"))
+        self.assertEqual(p["target"], Decimal("373.84"))
+        self.assertEqual(p["target_r"], Decimal("2.00"))
+        self.assertEqual(p["stop_label"], "1.5 x ATR(9) under the entry")
 
 
 class Cli(unittest.TestCase):

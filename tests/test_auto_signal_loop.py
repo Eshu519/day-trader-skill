@@ -571,5 +571,199 @@ class MegabullOrderFlowTests(unittest.TestCase):
         self.assertEqual(plan["orders"][2]["price"], 891.58)
 
 
+class CreatePlanTests(unittest.TestCase):
+    """Tests for create_plan(): ATR stop, 2R target, flat-by 15:10 IST."""
+
+    def test_create_plan_uses_atr_stop_and_2r_target(self):
+        captured = {}
+        def fake_run(cmd):
+            captured["cmd"] = cmd
+            return type("R", (), {"returncode": 0, "stdout": "plan written"})()
+        with patch.object(auto_loop, "run", side_effect=fake_run):
+            ok, out = auto_loop.create_plan("RELIANCE.NS", 2500.0)
+        self.assertTrue(ok)
+        self.assertIn("--stop atr:1.5", captured["cmd"])
+        self.assertIn("--target 2R", captured["cmd"])
+        self.assertIn("--flat-by 15:10", captured["cmd"])
+        self.assertIn("--from trader/entry.json", captured["cmd"])
+        self.assertIn("--write trader/plan.json", captured["cmd"])
+
+    def test_create_plan_falls_back_to_pct_stop(self):
+        calls = []
+        def fake_run(cmd):
+            calls.append(cmd)
+            r = type("R", (), {"returncode": 0 if len(calls) == 2 else 1,
+                               "stdout": "plan written"})()
+            return r
+        with patch.object(auto_loop, "run", side_effect=fake_run):
+            ok, out = auto_loop.create_plan("RELIANCE.NS", 2500.0)
+        self.assertTrue(ok)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("--stop atr:1.5", calls[0])
+        self.assertIn("--stop pct:1.5", calls[1])
+
+
+class ManageOpenPositionsTests(unittest.TestCase):
+    """Tests for manage_open_positions(): breakeven trailing at 1.0R."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.cwd = os.getcwd()
+        os.chdir(self.tmpdir.name)
+        os.makedirs("trader")
+        self.skill_dir_patch = patch.object(auto_loop, "SKILL_DIR", self.tmpdir.name)
+        self.skill_dir_patch.start()
+
+    def tearDown(self):
+        self.skill_dir_patch.stop()
+        os.chdir(self.cwd)
+
+    def _plan(self, entry=100.0, risk=2.0, stop_id="SL1", qty=10):
+        return {"symbol": "RELIANCE.NS", "entry": entry, "risk_per_share": risk,
+                "orders": [
+                    {"type": "ENTRY", "qty": qty, "order_id": "E1"},
+                    {"type": "STOP_LOSS", "qty": qty, "order_id": stop_id},
+                    {"type": "TAKE_PROFIT", "qty": qty, "order_id": "TP1"},
+                ]}
+
+    def test_trails_stop_to_breakeven_plus_0_15_percent_at_1r(self):
+        plan = self._plan(entry=100.0, risk=2.0)
+        with open("trader/plan.json", "w") as f:
+            json.dump(plan, f)
+
+        class FakeGroww:
+            def __init__(self):
+                self.modified = None
+            def modify_order(self, order_id, qty, order_type, price=None, trigger_price=None, segment="CASH"):
+                self.modified = (order_id, qty, order_type, price, trigger_price)
+                return {}
+
+        connector = FakeGroww()
+        with patch.object(auto_loop, "current_ist_datetime",
+                          return_value=datetime.datetime(2026, 12, 14, 10, 0)), \
+             patch.object(auto_loop, "has_in_progress_order", return_value=(True, "open")), \
+             patch.object(auto_loop, "get_broker_ltp", return_value=102.0), \
+             patch.object(auto_loop, "load_connector", return_value=connector):
+            auto_loop.manage_open_positions("groww")
+        self.assertIsNotNone(connector.modified)
+        self.assertEqual(connector.modified[0], "SL1")
+        self.assertEqual(connector.modified[2], "LIMIT")
+        self.assertAlmostEqual(connector.modified[3], 100.0 * 1.0015, places=4)  # breakeven + 0.15%
+        self.assertAlmostEqual(connector.modified[4], 100.0 * 1.0015, places=4)
+
+    def test_no_trail_before_1r(self):
+        plan = self._plan(entry=100.0, risk=2.0)
+        with open("trader/plan.json", "w") as f:
+            json.dump(plan, f)
+        connector = type("Groww", (), {"modify_order": lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not modify"))})()
+        with patch.object(auto_loop, "current_ist_datetime",
+                          return_value=datetime.datetime(2026, 12, 14, 10, 0)), \
+             patch.object(auto_loop, "has_in_progress_order", return_value=(True, "open")), \
+             patch.object(auto_loop, "get_broker_ltp", return_value=101.9), \
+             patch.object(auto_loop, "load_connector", return_value=connector):
+            auto_loop.manage_open_positions("groww")
+
+    def test_no_position_means_no_trail(self):
+        connector = type("Groww", (), {"modify_order": lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not modify"))})()
+        with patch.object(auto_loop, "current_ist_datetime",
+                          return_value=datetime.datetime(2026, 12, 14, 10, 0)), \
+             patch.object(auto_loop, "has_in_progress_order", return_value=(False, "")), \
+             patch.object(auto_loop, "load_connector", return_value=connector):
+            auto_loop.manage_open_positions("groww")
+
+
+class SquareOffTests(unittest.TestCase):
+    """Tests for 15:10 IST mandatory MIS square-off."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.cwd = os.getcwd()
+        os.chdir(self.tmpdir.name)
+        os.makedirs("trader")
+        self.skill_dir_patch = patch.object(auto_loop, "SKILL_DIR", self.tmpdir.name)
+        self.skill_dir_patch.start()
+
+    def tearDown(self):
+        self.skill_dir_patch.stop()
+        os.chdir(self.cwd)
+
+    def test_square_off_cancels_sl_tp_and_flattens_market_sell(self):
+        plan = {"symbol": "RELIANCE.NS", "entry": 100.0, "risk_per_share": 2.0,
+                "orders": [
+                    {"type": "ENTRY", "qty": 10, "order_id": "E1"},
+                    {"type": "STOP_LOSS", "qty": 10, "order_id": "SL1"},
+                    {"type": "TAKE_PROFIT", "qty": 10, "order_id": "TP1"},
+                ]}
+        with open("trader/plan.json", "w") as f:
+            json.dump(plan, f)
+        cancelled = []
+        flattened = []
+
+        class FakeGroww:
+            def cancel_order(self, oid):
+                cancelled.append(oid)
+            def flatten_position(self, sym, qty):
+                flattened.append((sym, qty))
+
+        connector = FakeGroww()
+        with patch.object(auto_loop, "current_ist_datetime",
+                          return_value=datetime.datetime(2026, 12, 14, 15, 10)), \
+             patch.object(auto_loop, "load_connector", return_value=connector):
+            auto_loop.square_off_open_positions("groww")
+        self.assertIn("SL1", cancelled)
+        self.assertIn("TP1", cancelled)
+        self.assertEqual(flattened, [("RELIANCE", 10)])
+
+    def test_manage_open_positions_triggers_square_off_at_1510(self):
+        plan = {"symbol": "RELIANCE.NS", "entry": 100.0, "risk_per_share": 2.0,
+                "orders": [
+                    {"type": "ENTRY", "qty": 10, "order_id": "E1"},
+                    {"type": "STOP_LOSS", "qty": 10, "order_id": "SL1"},
+                    {"type": "TAKE_PROFIT", "qty": 10, "order_id": "TP1"},
+                ]}
+        with open("trader/plan.json", "w") as f:
+            json.dump(plan, f)
+        flattened = []
+
+        class FakeGroww:
+            def cancel_order(self, oid):
+                pass
+            def flatten_position(self, sym, qty):
+                flattened.append((sym, qty))
+
+        connector = FakeGroww()
+        with patch.object(auto_loop, "current_ist_datetime",
+                          return_value=datetime.datetime(2026, 12, 14, 15, 10)), \
+             patch.object(auto_loop, "has_in_progress_order", return_value=(True, "open")), \
+             patch.object(auto_loop, "load_connector", return_value=connector):
+            auto_loop.manage_open_positions("groww")
+        self.assertEqual(flattened, [("RELIANCE", 10)])
+
+    def test_no_square_off_before_1510(self):
+        plan = {"symbol": "RELIANCE.NS", "entry": 100.0, "risk_per_share": 2.0,
+                "orders": [
+                    {"type": "ENTRY", "qty": 10, "order_id": "E1"},
+                    {"type": "STOP_LOSS", "qty": 10, "order_id": "SL1"},
+                    {"type": "TAKE_PROFIT", "qty": 10, "order_id": "TP1"},
+                ]}
+        with open("trader/plan.json", "w") as f:
+            json.dump(plan, f)
+
+        class FakeGroww:
+            def cancel_order(self, oid):
+                raise AssertionError("should not cancel")
+            def flatten_position(self, sym, qty):
+                raise AssertionError("should not flatten")
+
+        connector = FakeGroww()
+        with patch.object(auto_loop, "current_ist_datetime",
+                          return_value=datetime.datetime(2026, 12, 14, 15, 9)), \
+             patch.object(auto_loop, "has_in_progress_order", return_value=(True, "open")), \
+             patch.object(auto_loop, "load_connector", return_value=connector):
+            auto_loop.manage_open_positions("groww")
+
+
 if __name__ == "__main__":
     unittest.main()

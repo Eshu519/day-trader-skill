@@ -56,7 +56,8 @@ HOSTS = ("query2", "query1")
 INTERVALS = {"1m": 60, "5m": 300}
 DEFAULTS = {"flat_by": "15:25", "min_reward_risk": 1.0}
 ATR_BARS = 14
-MIN_RISK_PCT = Decimal("0.05")     # risk under 0.05% of the price is inside the spread's noise
+MIN_RISK_PCT = Decimal("0.6")      # risk under 0.6% of the price is inside NSE noise
+MAX_RISK_PCT = Decimal("2.5")      # risk over 2.5% of the entry over-risks capital
 CENT = Decimal("0.01")
 EPOCH = datetime.datetime(1970, 1, 1)
 NOTE = "A stop is a plan, not a guarantee: a gap or a fast market can fill past it."
@@ -297,9 +298,14 @@ def compute(entry, stop_rule, stop_param, target_rule, target_param, or_high=Non
     risk = e - stop
     floor_risk = e * MIN_RISK_PCT / 100
     if risk < floor_risk:
-        raise PlanError("the stop is %s under the entry, less than 0.05%% of the price (%s on %s): too tight to "
-                        "survive the spread, normal wiggle would stop you out. Widen it."
+        raise PlanError("the stop is %s under the entry, less than 0.6%% of the price (%s on %s): too tight to "
+                        "survive NSE noise, normal wiggle would stop you out. Widen it."
                         % (money(risk), money(floor_risk.quantize(CENT, rounding=ROUND_HALF_UP)), money(e)))
+    ceil_risk = e * MAX_RISK_PCT / 100
+    if risk > ceil_risk:
+        raise PlanError("the stop is %s under the entry, more than 2.5%% of the price (%s on %s): that over-risks "
+                        "capital. Tighten the stop or skip the trade."
+                        % (money(risk), money(ceil_risk.quantize(CENT, rounding=ROUND_HALF_UP)), money(e)))
     if target_rule == "r":
         target = cents(e + target_param * risk)
         t_label = r_label(target_param)
