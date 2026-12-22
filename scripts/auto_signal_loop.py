@@ -759,6 +759,42 @@ def manage_open_positions(broker):
         except Exception:
             continue
 
+        # Stop price from the plan (STOP_LOSS order price).
+        stop_px = None
+        if plan_symbol:
+            for order in plan.get("orders", []):
+                if order.get("type") == "STOP_LOSS":
+                    try:
+                        stop_px = float(order.get("price") or 0)
+                    except (TypeError, ValueError):
+                        stop_px = None
+                    break
+
+        # Stop-loss hit: LTP at or below the stop price -> flatten immediately
+        # with a MARKET SELL so the losing position is closed without waiting
+        # for the broker's trigger or the 15:10 IST square-off.
+        if stop_px and ltp <= stop_px:
+            qty = 0
+            if plan_symbol:
+                for order in plan.get("orders", []):
+                    if order.get("type") == "ENTRY":
+                        qty = int(order.get("qty", 0) or 0)
+                        break
+            if qty:
+                try:
+                    if broker == "groww":
+                        gw = load_connector("groww")
+                        gw.flatten_position(symbol, qty)
+                    elif broker == "megabull":
+                        mb = load_connector("megabull")
+                        mb.place_order({"symbol": symbol, "qty": qty, "side": "SELL",
+                                        "type": "MARKET", "product": "MIS"})
+                    print(f"Stop-loss hit for {symbol}: LTP Rs{ltp:.2f} <= stop Rs{stop_px:.2f}; "
+                          f"MARKET SELL {qty} to flatten.")
+                except Exception as e:
+                    print(f"Failed to flatten {symbol} on stop-loss hit: {e}")
+            continue
+
         # 1.0R profit reached: trail the stop to breakeven + 0.15%
         # (covers round-trip NSE charges) so a winning trade never turns
         # into a loss. Needs entry + risk from the plan.
