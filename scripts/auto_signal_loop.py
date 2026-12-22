@@ -769,11 +769,24 @@ def manage_open_positions(broker):
         positions_broker = []
     pos_records = response_records(positions_broker, ("positions", "position_list", "net_positions"),
                                    "%s positions" % broker)
+    open_symbols = set()
     for rec in pos_records:
         if position_is_open(rec):
             sym = record_symbol(rec)
             if sym:
+                open_symbols.add(normalize_symbol(sym))
                 symbols.add(sym)
+
+    # Remove stale positions from plan.json that are no longer open in the broker.
+    if positions:
+        live_positions = [p for p in positions if normalize_symbol(p.get("symbol", "")) in open_symbols]
+        if len(live_positions) != len(positions):
+            plan["positions"] = live_positions
+            try:
+                with open(plan_path, "w") as f:
+                    json.dump(plan, f, indent=2)
+            except Exception:
+                pass
 
     if not symbols:
         print("No open positions to manage.")
