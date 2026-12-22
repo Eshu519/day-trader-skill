@@ -501,16 +501,17 @@ def create_plan(symbol, entry_price):
     """Create exit plan via trader-exit: ATR stop, 2R target, flat by 15:10 IST.
 
     Uses the confirmed trader/entry.json. Falls back to a 1.5% percentage stop
-    only when intraday bars are unavailable for the ATR stop.
+    only when intraday bars are unavailable for the ATR stop. Passes --entry so
+    the plan can be created ahead even when entry.json is still "waiting".
     """
     cmd = (f"{PYTHON} {SKILL_DIR}/trader-exit/exit.py plan --from trader/entry.json "
-           f"--stop atr:1.5 --target 2R --flat-by 15:10 --write trader/plan.json")
+           f"--entry {entry_price} --stop atr:1.5 --target 2R --flat-by 15:10 --write trader/plan.json")
     result = run(cmd)
     if result.returncode == 0:
         return True, result.stdout
     # Intraday bars unavailable: fall back to a percentage stop.
     cmd = (f"{PYTHON} {SKILL_DIR}/trader-exit/exit.py plan --from trader/entry.json "
-           f"--stop pct:1.5 --target 2R --flat-by 15:10 --write trader/plan.json")
+           f"--entry {entry_price} --stop pct:1.5 --target 2R --flat-by 15:10 --write trader/plan.json")
     result = run(cmd)
     return result.returncode == 0, result.stdout
 

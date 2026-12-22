@@ -586,6 +586,7 @@ class CreatePlanTests(unittest.TestCase):
         self.assertIn("--target 2R", captured["cmd"])
         self.assertIn("--flat-by 15:10", captured["cmd"])
         self.assertIn("--from trader/entry.json", captured["cmd"])
+        self.assertIn("--entry 2500.0", captured["cmd"])
         self.assertIn("--write trader/plan.json", captured["cmd"])
 
     def test_create_plan_falls_back_to_pct_stop(self):
@@ -600,7 +601,9 @@ class CreatePlanTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(len(calls), 2)
         self.assertIn("--stop atr:1.5", calls[0])
+        self.assertIn("--entry 2500.0", calls[0])
         self.assertIn("--stop pct:1.5", calls[1])
+        self.assertIn("--entry 2500.0", calls[1])
 
 
 class ManageOpenPositionsTests(unittest.TestCase):
