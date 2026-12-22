@@ -686,7 +686,7 @@ def manage_open_positions(broker):
     """Check open positions at the start of every cycle:
     - Trail the stop to breakeven + 0.15% once unrealized profit >= 1.0R.
     - Flatten all MIS positions at/after 15:10 IST (avoid Groww 15:15-15:20 penalty).
-    Manages positions from both trader/plan.json and live broker positions.
+    Manages positions from trader/plan.json, trader/orders.json, and live broker positions.
     """
     now_ist = current_ist_datetime()
     print(f"Managing open positions at {now_ist.strftime('%H:%M')} IST...")
@@ -697,8 +697,8 @@ def manage_open_positions(broker):
         square_off_open_positions(broker)
         return
 
-    # Gather symbols to manage: from plan.json first, then from live broker
-    # positions so positions opened in earlier cycles are still managed.
+    # Gather symbols to manage: from plan.json / orders.json first, then from live
+    # broker positions so positions opened in earlier cycles are still managed.
     symbols = set()
     plan = {}
     plan_path = os.path.join(SKILL_DIR, "trader", "plan.json")
@@ -710,6 +710,48 @@ def manage_open_positions(broker):
             plan = {}
     if plan.get("symbol"):
         symbols.add(normalize_symbol(plan["symbol"]))
+
+    # Fallback: read plan data from trader/orders.json (each order embeds its plan).
+    orders_path = os.path.join(SKILL_DIR, "trader", "orders.json")
+    orders_plan = {}
+    if os.path.exists(orders_path):
+        try:
+            with open(orders_path, "r") as f:
+                orders_doc = json.load(f)
+        except Exception:
+            orders_doc = {}
+        for order in orders_doc.get("orders", []):
+            sym = order.get("symbol") or order.get("symbol_name") or ""
+            if not sym:
+                p = order.get("plan") or {}
+                sym = p.get("symbol", "")
+            if not sym:
+                continue
+            sym = normalize_symbol(sym)
+            symbols.add(sym)
+            # Use the first matching order's plan data for stop/entry/risk.
+            if not orders_plan.get("symbol"):
+                p = order.get("plan") or {}
+                orders_plan = {
+                    "symbol": sym,
+                    "entry": p.get("entry"),
+                    "stop": p.get("stop"),
+                    "risk_per_share": p.get("risk_per_share"),
+                    "target": p.get("target"),
+                    "orders": [
+                        {"type": "ENTRY", "qty": order.get("qty"), "order_id": order.get("order_id") or ""},
+                        {"type": "STOP_LOSS", "qty": order.get("qty"), "order_id": "",
+                         "price": p.get("stop")},
+                        {"type": "TAKE_PROFIT", "qty": order.get("qty"), "order_id": "",
+                         "price": p.get("target")},
+                    ],
+                }
+
+    # Merge: plan.json takes precedence; orders.json fills gaps.
+    if not plan.get("symbol") and orders_plan.get("symbol"):
+        plan = orders_plan
+        if plan.get("symbol"):
+            symbols.add(normalize_symbol(plan["symbol"]))
 
     # Add any open broker positions not already covered by the plan.
     try:
@@ -769,6 +811,12 @@ def manage_open_positions(broker):
                     except (TypeError, ValueError):
                         stop_px = None
                     break
+            # Fallback: stop from plan's embedded "stop" field.
+            if stop_px is None and plan.get("stop") is not None:
+                try:
+                    stop_px = float(plan.get("stop"))
+                except (TypeError, ValueError):
+                    stop_px = None
 
         # Stop-loss hit: LTP at or below the stop price -> flatten immediately
         # with a MARKET SELL so the losing position is closed without waiting
@@ -780,6 +828,12 @@ def manage_open_positions(broker):
                     if order.get("type") == "ENTRY":
                         qty = int(order.get("qty", 0) or 0)
                         break
+            # Fallback qty from plan.
+            if not qty and plan.get("qty") is not None:
+                try:
+                    qty = int(plan.get("qty"))
+                except (TypeError, ValueError):
+                    qty = 0
             if qty:
                 try:
                     if broker == "groww":
@@ -824,12 +878,12 @@ def manage_open_positions(broker):
 
 def square_off_open_positions(broker):
     """At/after 15:10 IST: cancel pending SL/TP orders and submit MARKET SELL flatten.
-    Gathers symbols from both plan.json and live broker positions.
+    Gathers symbols from plan.json, orders.json, and live broker positions.
     """
     now_ist = current_ist_datetime()
     square_off_t = _ist_time(now_ist, 15, 10)
 
-    # Gather symbols from plan.json and live broker positions.
+    # Gather symbols from plan.json, orders.json, and live broker positions.
     symbols = set()
     plan = {}
     plan_path = os.path.join(SKILL_DIR, "trader", "plan.json")
@@ -841,6 +895,36 @@ def square_off_open_positions(broker):
             plan = {}
     if plan.get("symbol"):
         symbols.add(normalize_symbol(plan["symbol"]))
+
+    # Fallback: read plan data from trader/orders.json.
+    orders_path = os.path.join(SKILL_DIR, "trader", "orders.json")
+    if not plan.get("symbol") and os.path.exists(orders_path):
+        try:
+            with open(orders_path, "r") as f:
+                orders_doc = json.load(f)
+        except Exception:
+            orders_doc = {}
+        for order in orders_doc.get("orders", []):
+            sym = order.get("symbol") or order.get("symbol_name") or ""
+            if not sym:
+                p = order.get("plan") or {}
+                sym = p.get("symbol", "")
+            if not sym:
+                continue
+            sym = normalize_symbol(sym)
+            symbols.add(sym)
+            if not plan.get("symbol"):
+                p = order.get("plan") or {}
+                plan = {
+                    "symbol": sym,
+                    "orders": [
+                        {"type": "ENTRY", "qty": order.get("qty"), "order_id": order.get("order_id") or ""},
+                        {"type": "STOP_LOSS", "qty": order.get("qty"), "order_id": "",
+                         "price": p.get("stop")},
+                        {"type": "TAKE_PROFIT", "qty": order.get("qty"), "order_id": "",
+                         "price": p.get("target")},
+                    ],
+                }
 
     try:
         connector = load_connector(broker)
@@ -876,6 +960,22 @@ def square_off_open_positions(broker):
                         target_order_ids.append(oid)
                 if otype == "ENTRY":
                     qty = int(order.get("qty", 0) or 0)
+
+        # Fallback qty from orders.json.
+        if not qty:
+            try:
+                with open(orders_path, "r") as f:
+                    orders_doc = json.load(f)
+                for order in orders_doc.get("orders", []):
+                    sym = order.get("symbol") or order.get("symbol_name") or ""
+                    if not sym:
+                        p = order.get("plan") or {}
+                        sym = p.get("symbol", "")
+                    if normalize_symbol(sym) == symbol:
+                        qty = int(order.get("qty", 0) or 0)
+                        break
+            except Exception:
+                pass
 
         # Cancel pending stop-loss and take-profit orders.
         for order_id in stop_order_ids + target_order_ids:
