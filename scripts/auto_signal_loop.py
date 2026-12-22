@@ -1039,6 +1039,10 @@ def square_off_open_positions(broker):
 
 
 def main():
+    # Position management interval (seconds): check open positions every 60s.
+    MANAGE_INTERVAL = 60
+    last_manage_time = 0.0
+
     while True:
         print(f"\n=== Auto-signal loop: {time.strftime('%Y-%m-%d %H:%M')} ===")
 
@@ -1047,15 +1051,20 @@ def main():
         now_ist = current_ist_datetime()
         if not is_market_hours(now_ist):
             print("Outside NSE market session (09:15-15:30 IST, Mon-Fri, non-holiday); sleeping.")
-            time.sleep(INTERVAL)
+            time.sleep(MANAGE_INTERVAL)
             continue
 
         broker = current_broker()
-        # Manage any open positions at the start of every cycle.
-        try:
-            manage_open_positions(broker)
-        except Exception as e:
-            print(f"Position management check failed: {type(e).__name__}: {e}")
+
+        # Manage open positions every 60s: trail stop to breakeven at 1.0R,
+        # flatten on stop-loss hit, and square off at 15:10 IST.
+        now_ts = time.time()
+        if now_ts - last_manage_time >= MANAGE_INTERVAL:
+            try:
+                manage_open_positions(broker)
+            except Exception as e:
+                print(f"Position management check failed: {type(e).__name__}: {e}")
+            last_manage_time = now_ts
 
         print("Scanning India universe...")
         india_hits = scan_universe("trader/universe_india.txt", limit=500)
@@ -1207,8 +1216,8 @@ def main():
                 os.makedirs("trader/state", exist_ok=True)
                 with open("trader/state/auto.json", "a") as f:
                     f.write(json.dumps(log_entry) + "\n")
-                print(f"Sleeping {INTERVAL}s...")
-                time.sleep(INTERVAL)
+                print(f"Sleeping {MANAGE_INTERVAL}s...")
+                time.sleep(MANAGE_INTERVAL)
                 continue
 
             print("Creating exit plan...")
@@ -1222,7 +1231,7 @@ def main():
                 os.makedirs("trader/state", exist_ok=True)
                 with open("trader/state/auto.json", "a") as f:
                     f.write(json.dumps(log_entry) + "\n")
-                time.sleep(INTERVAL)
+                time.sleep(MANAGE_INTERVAL)
                 continue
 
             print("Adding alerts...")
@@ -1246,7 +1255,7 @@ def main():
                 os.makedirs("trader/state", exist_ok=True)
                 with open("trader/state/auto.json", "a") as f:
                     f.write(json.dumps(log_entry) + "\n")
-                time.sleep(INTERVAL)
+                time.sleep(MANAGE_INTERVAL)
                 continue
 
             print("Running risk check...")
@@ -1260,7 +1269,7 @@ def main():
                 os.makedirs("trader/state", exist_ok=True)
                 with open("trader/state/auto.json", "a") as f:
                     f.write(json.dumps(log_entry) + "\n")
-                time.sleep(INTERVAL)
+                time.sleep(MANAGE_INTERVAL)
                 continue
 
             print(f"Placing order via {broker}...")
@@ -1354,18 +1363,6 @@ def main():
                         json.dump(plan_data, f, indent=2)
                 except Exception as e:
                     print(f"Warning: Could not update plan.json: {e}")
-
-                # Position management sub-loop: check every 60s while open.
-                # Trails stop to breakeven at 1.0R; flattens at 15:10 IST.
-                print(f"Managing open position for {symbol} (checks every 60s)...")
-                try:
-                    while True:
-                        manage_open_positions(broker)
-                        time.sleep(60)
-                except KeyboardInterrupt:
-                    raise
-                except Exception as e:
-                    print(f"Position management loop ended: {e}")
             else:
                 print(f"{broker} order failed: {order_out}")
                 record_broker_result(False, "")
@@ -1398,8 +1395,8 @@ def main():
         with open("trader/state/auto.json", "a") as f:
             f.write(json.dumps(log_entry) + "\n")
 
-        print(f"Sleeping {INTERVAL}s...")
-        time.sleep(INTERVAL)
+        print(f"Sleeping {MANAGE_INTERVAL}s...")
+        time.sleep(MANAGE_INTERVAL)
 
 
 if __name__ == "__main__":
