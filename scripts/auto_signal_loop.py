@@ -1221,6 +1221,17 @@ def main():
                 continue
 
             print("Creating exit plan...")
+            # Preserve existing positions from plan.json because exit.py --write
+            # overwrites the entire file with just the current symbol's plan.
+            existing_positions = []
+            plan_path = os.path.join(SKILL_DIR, "trader", "plan.json")
+            if os.path.exists(plan_path):
+                try:
+                    with open(plan_path, "r") as f:
+                        existing_plan = json.load(f)
+                    existing_positions = existing_plan.get("positions", [])
+                except Exception:
+                    existing_positions = []
             plan_ok, plan_out = create_plan(symbol, price)
             if plan_ok:
                 print(plan_out.strip())
@@ -1309,7 +1320,8 @@ def main():
                     if os.path.exists(plan_path):
                         with open(plan_path, "r") as f:
                             plan_data = json.load(f)
-                    positions = plan_data.setdefault("positions", [])
+                    # Restore positions preserved before create_plan overwrote the file.
+                    positions = list(existing_positions)
                     # Remove any existing position for this symbol (replace with latest).
                     positions = [p for p in positions if normalize_symbol(p.get("symbol", "")) != normalize_symbol(symbol)]
                     position = {
