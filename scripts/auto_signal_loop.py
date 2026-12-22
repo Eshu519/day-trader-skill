@@ -686,7 +686,8 @@ def manage_open_positions(broker):
     """Check open positions at the start of every cycle:
     - Trail the stop to breakeven + 0.15% once unrealized profit >= 1.0R.
     - Flatten all MIS positions at/after 15:10 IST (avoid Groww 15:15-15:20 penalty).
-    Manages positions from trader/plan.json, trader/orders.json, and live broker positions.
+    Manages positions from trader/plan.json (positions array), trader/orders.json,
+    and live broker positions.
     """
     now_ist = current_ist_datetime()
     print(f"Managing open positions at {now_ist.strftime('%H:%M')} IST...")
@@ -697,7 +698,7 @@ def manage_open_positions(broker):
         square_off_open_positions(broker)
         return
 
-    # Gather symbols to manage: from plan.json / orders.json first, then from live
+    # Gather symbols to manage: from plan.json positions array first, then from live
     # broker positions so positions opened in earlier cycles are still managed.
     symbols = set()
     plan = {}
@@ -708,6 +709,12 @@ def manage_open_positions(broker):
                 plan = json.load(f)
         except Exception:
             plan = {}
+    positions = plan.get("positions", [])
+    for pos in positions:
+        sym = pos.get("symbol")
+        if sym:
+            symbols.add(normalize_symbol(sym))
+    # Backward compat: top-level symbol.
     if plan.get("symbol"):
         symbols.add(normalize_symbol(plan["symbol"]))
 
@@ -748,18 +755,19 @@ def manage_open_positions(broker):
                 }
 
     # Merge: plan.json takes precedence; orders.json fills gaps.
-    if not plan.get("symbol") and orders_plan.get("symbol"):
+    if not positions and not plan.get("symbol") and orders_plan.get("symbol"):
         plan = orders_plan
+        positions = plan.get("positions", [])
         if plan.get("symbol"):
             symbols.add(normalize_symbol(plan["symbol"]))
 
     # Add any open broker positions not already covered by the plan.
     try:
         connector = load_connector(broker)
-        positions = connector.get_positions()
+        positions_broker = connector.get_positions()
     except Exception:
-        positions = []
-    pos_records = response_records(positions, ("positions", "position_list", "net_positions"),
+        positions_broker = []
+    pos_records = response_records(positions_broker, ("positions", "position_list", "net_positions"),
                                    "%s positions" % broker)
     for rec in pos_records:
         if position_is_open(rec):
@@ -772,19 +780,33 @@ def manage_open_positions(broker):
         return
 
     for symbol in sorted(symbols):
-        # Plan data for this symbol (entry, risk, stop order id, qty).
-        plan_symbol = plan.get("symbol") if normalize_symbol(plan.get("symbol")) == symbol else None
+        # Find plan data for this symbol from the positions array.
+        pos_plan = None
+        for pos in positions:
+            if normalize_symbol(pos.get("symbol", "")) == symbol:
+                pos_plan = pos
+                break
+        # Backward compat: top-level plan.
+        if pos_plan is None and normalize_symbol(plan.get("symbol", "")) == symbol:
+            pos_plan = plan
+
         entry = None
         risk = None
         stop_order_id = None
         stop_qty = 0
-        if plan_symbol:
-            entry = plan.get("entry")
-            risk = plan.get("risk_per_share")
-            for order in plan.get("orders", []):
+        stop_px = None
+        if pos_plan:
+            entry = pos_plan.get("entry")
+            risk = pos_plan.get("risk_per_share")
+            stop_px = pos_plan.get("stop")
+            for order in pos_plan.get("orders", []):
                 if order.get("type") == "STOP_LOSS":
                     stop_order_id = order.get("order_id")
                     stop_qty = int(order.get("qty", 0) or 0)
+                    try:
+                        stop_px = float(order.get("price") or 0)
+                    except (TypeError, ValueError):
+                        stop_px = None
                     break
 
         # Only manage while a position is open for this symbol.
@@ -801,37 +823,19 @@ def manage_open_positions(broker):
         except Exception:
             continue
 
-        # Stop price from the plan (STOP_LOSS order price).
-        stop_px = None
-        if plan_symbol:
-            for order in plan.get("orders", []):
-                if order.get("type") == "STOP_LOSS":
-                    try:
-                        stop_px = float(order.get("price") or 0)
-                    except (TypeError, ValueError):
-                        stop_px = None
-                    break
-            # Fallback: stop from plan's embedded "stop" field.
-            if stop_px is None and plan.get("stop") is not None:
-                try:
-                    stop_px = float(plan.get("stop"))
-                except (TypeError, ValueError):
-                    stop_px = None
-
         # Stop-loss hit: LTP at or below the stop price -> flatten immediately
         # with a MARKET SELL so the losing position is closed without waiting
         # for the broker's trigger or the 15:10 IST square-off.
         if stop_px and ltp <= stop_px:
             qty = 0
-            if plan_symbol:
-                for order in plan.get("orders", []):
+            if pos_plan:
+                for order in pos_plan.get("orders", []):
                     if order.get("type") == "ENTRY":
                         qty = int(order.get("qty", 0) or 0)
                         break
-            # Fallback qty from plan.
-            if not qty and plan.get("qty") is not None:
+            if not qty and pos_plan and pos_plan.get("qty") is not None:
                 try:
-                    qty = int(plan.get("qty"))
+                    qty = int(pos_plan.get("qty"))
                 except (TypeError, ValueError):
                     qty = 0
             if qty:
@@ -878,12 +882,12 @@ def manage_open_positions(broker):
 
 def square_off_open_positions(broker):
     """At/after 15:10 IST: cancel pending SL/TP orders and submit MARKET SELL flatten.
-    Gathers symbols from plan.json, orders.json, and live broker positions.
+    Gathers symbols from plan.json positions array, orders.json, and live broker positions.
     """
     now_ist = current_ist_datetime()
     square_off_t = _ist_time(now_ist, 15, 10)
 
-    # Gather symbols from plan.json, orders.json, and live broker positions.
+    # Gather symbols from plan.json positions array, orders.json, and live broker positions.
     symbols = set()
     plan = {}
     plan_path = os.path.join(SKILL_DIR, "trader", "plan.json")
@@ -893,12 +897,18 @@ def square_off_open_positions(broker):
                 plan = json.load(f)
         except Exception:
             plan = {}
+    positions = plan.get("positions", [])
+    for pos in positions:
+        sym = pos.get("symbol")
+        if sym:
+            symbols.add(normalize_symbol(sym))
+    # Backward compat: top-level symbol.
     if plan.get("symbol"):
         symbols.add(normalize_symbol(plan["symbol"]))
 
     # Fallback: read plan data from trader/orders.json.
     orders_path = os.path.join(SKILL_DIR, "trader", "orders.json")
-    if not plan.get("symbol") and os.path.exists(orders_path):
+    if not positions and not plan.get("symbol") and os.path.exists(orders_path):
         try:
             with open(orders_path, "r") as f:
                 orders_doc = json.load(f)
@@ -928,10 +938,10 @@ def square_off_open_positions(broker):
 
     try:
         connector = load_connector(broker)
-        positions = connector.get_positions()
+        positions_broker = connector.get_positions()
     except Exception:
-        positions = []
-    pos_records = response_records(positions, ("positions", "position_list", "net_positions"),
+        positions_broker = []
+    pos_records = response_records(positions_broker, ("positions", "position_list", "net_positions"),
                                    "%s positions" % broker)
     for rec in pos_records:
         if position_is_open(rec):
@@ -944,13 +954,21 @@ def square_off_open_positions(broker):
         return
 
     for symbol in sorted(symbols):
-        # Plan data for this symbol (stop/tp order ids, entry qty).
-        plan_symbol = plan.get("symbol") if normalize_symbol(plan.get("symbol")) == symbol else None
+        # Find plan data for this symbol from the positions array.
+        pos_plan = None
+        for pos in positions:
+            if normalize_symbol(pos.get("symbol", "")) == symbol:
+                pos_plan = pos
+                break
+        # Backward compat: top-level plan.
+        if pos_plan is None and normalize_symbol(plan.get("symbol", "")) == symbol:
+            pos_plan = plan
+
         stop_order_ids = []
         target_order_ids = []
         qty = 0
-        if plan_symbol:
-            for order in plan.get("orders", []):
+        if pos_plan:
+            for order in pos_plan.get("orders", []):
                 otype = order.get("type")
                 oid = order.get("order_id")
                 if oid:
@@ -1261,41 +1279,64 @@ def main():
                 order_symbol = ticket.get("symbol") or symbol
                 record_traded_today(order_symbol)
 
-                # Update plan.json with all three orders (entry, stop_loss, take_profit)
+                # Update plan.json: append this position's orders to the positions
+                # array so multiple open positions can be managed simultaneously.
                 try:
                     plan_path = os.path.join(SKILL_DIR, "trader", "plan.json")
                     plan_data = {}
                     if os.path.exists(plan_path):
                         with open(plan_path, "r") as f:
                             plan_data = json.load(f)
-                    plan_data["orders"] = [
-                        {
-                            "symbol": ticket.get("symbol"),
-                            "side": "BUY",
-                            "qty": int(float(ticket.get("qty", 0))),
-                            "price": float(ticket.get("price", 0)),
-                            "order_id": (entry_result.get("groww_order_id")
-                                         or entry_result.get("order_id")
-                                         or entry_result.get("id") or ""),
-                            "type": "ENTRY",
-                        },
-                        {
-                            "symbol": ticket.get("symbol"),
-                            "side": "SELL",
-                            "qty": int(float(ticket.get("qty", 0))),
-                            "price": float(stop_price) if stop_price else 0.0,
-                            "order_id": stop_result.get("groww_order_id") or stop_result.get("order_id") or "",
-                            "type": "STOP_LOSS",
-                        },
-                        {
-                            "symbol": ticket.get("symbol"),
-                            "side": "SELL",
-                            "qty": int(float(ticket.get("qty", 0))),
-                            "price": float(target_price) if target_price else 0.0,
-                            "order_id": target_result.get("groww_order_id") or target_result.get("order_id") or "",
-                            "type": "TAKE_PROFIT",
-                        },
-                    ]
+                    positions = plan_data.setdefault("positions", [])
+                    # Remove any existing position for this symbol (replace with latest).
+                    positions = [p for p in positions if normalize_symbol(p.get("symbol", "")) != normalize_symbol(symbol)]
+                    position = {
+                        "symbol": ticket.get("symbol"),
+                        "entry": float(ticket.get("price", 0)),
+                        "stop": float(stop_price) if stop_price else 0.0,
+                        "target": float(target_price) if target_price else 0.0,
+                        "risk_per_share": (float(ticket.get("price", 0)) - float(stop_price))
+                                          if (ticket.get("price") and stop_price) else None,
+                        "orders": [
+                            {
+                                "symbol": ticket.get("symbol"),
+                                "side": "BUY",
+                                "qty": int(float(ticket.get("qty", 0))),
+                                "price": float(ticket.get("price", 0)),
+                                "order_id": (entry_result.get("groww_order_id")
+                                             or entry_result.get("order_id")
+                                             or entry_result.get("id") or ""),
+                                "type": "ENTRY",
+                            },
+                            {
+                                "symbol": ticket.get("symbol"),
+                                "side": "SELL",
+                                "qty": int(float(ticket.get("qty", 0))),
+                                "price": float(stop_price) if stop_price else 0.0,
+                                "order_id": stop_result.get("groww_order_id") or stop_result.get("order_id") or "",
+                                "type": "STOP_LOSS",
+                            },
+                            {
+                                "symbol": ticket.get("symbol"),
+                                "side": "SELL",
+                                "qty": int(float(ticket.get("qty", 0))),
+                                "price": float(target_price) if target_price else 0.0,
+                                "order_id": target_result.get("groww_order_id") or target_result.get("order_id") or "",
+                                "type": "TAKE_PROFIT",
+                            },
+                        ],
+                    }
+                    positions.append(position)
+                    plan_data["positions"] = positions
+                    # Keep top-level fields for backward compatibility (latest position).
+                    if position["symbol"]:
+                        plan_data["symbol"] = position["symbol"]
+                        plan_data["entry"] = position["entry"]
+                        plan_data["stop"] = position["stop"]
+                        plan_data["target"] = position["target"]
+                        plan_data["risk_per_share"] = position["risk_per_share"]
+                    plan_data["flat_by"] = "15:10"
+                    plan_data["date"] = ist_date_str()
                     with open(plan_path, "w") as f:
                         json.dump(plan_data, f, indent=2)
                 except Exception as e:
