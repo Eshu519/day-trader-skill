@@ -808,10 +808,12 @@ def manage_open_positions(broker):
         stop_order_id = None
         stop_qty = 0
         stop_px = None
+        target_px = None
         if pos_plan:
             entry = pos_plan.get("entry")
             risk = pos_plan.get("risk_per_share")
             stop_px = pos_plan.get("stop")
+            target_px = pos_plan.get("target")
             for order in pos_plan.get("orders", []):
                 if order.get("type") == "STOP_LOSS":
                     stop_order_id = order.get("order_id")
@@ -821,6 +823,11 @@ def manage_open_positions(broker):
                     except (TypeError, ValueError):
                         stop_px = None
                     break
+                if order.get("type") == "TAKE_PROFIT":
+                    try:
+                        target_px = float(order.get("price") or 0)
+                    except (TypeError, ValueError):
+                        target_px = None
 
         # Only manage while a position is open for this symbol.
         try:
@@ -866,6 +873,34 @@ def manage_open_positions(broker):
                     print(f"Failed to flatten {symbol} on stop-loss hit: {e}")
             continue
 
+        # Take-profit hit: LTP at or above the target price -> flatten immediately
+        if target_px and ltp >= target_px:
+            qty = 0
+            if pos_plan:
+                for order in pos_plan.get("orders", []):
+                    if order.get("type") == "ENTRY":
+                        qty = int(order.get("qty", 0) or 0)
+                        break
+            if not qty and pos_plan and pos_plan.get("qty") is not None:
+                try:
+                    qty = int(pos_plan.get("qty"))
+                except (TypeError, ValueError):
+                    qty = 0
+            if qty:
+                try:
+                    if broker == "groww":
+                        gw = load_connector("groww")
+                        gw.flatten_position(symbol, qty)
+                    elif broker == "megabull":
+                        mb = load_connector("megabull")
+                        mb.place_order({"symbol": symbol, "qty": qty, "side": "SELL",
+                                        "type": "MARKET", "product": "MIS"})
+                    print(f"Take-profit hit for {symbol}: LTP Rs{ltp:.2f} >= target Rs{target_px:.2f}; "
+                          f"MARKET SELL {qty} to flatten.")
+                except Exception as e:
+                    print(f"Failed to flatten {symbol} on take-profit hit: {e}")
+            continue
+
         # 1.0R profit reached: trail the stop to breakeven + 0.15%
         # (covers round-trip NSE charges) so a winning trade never turns
         # into a loss. Needs entry + risk from the plan.
@@ -889,8 +924,12 @@ def manage_open_positions(broker):
                 except Exception as e:
                     print(f"Failed to trail stop for {symbol}: {e}")
         else:
-            print(f"Managing {symbol} at LTP Rs{ltp:.2f}: no plan data (entry/risk/stop order) "
-                  f"available for breakeven trail; will flatten at 15:10 IST.")
+            if pos_plan:
+                print(f"Managing {symbol} at LTP Rs{ltp:.2f}: plan data exists but stop order not yet placed; "
+                      f"will flatten at 15:10 IST.")
+            else:
+                print(f"Managing {symbol} at LTP Rs{ltp:.2f}: no plan data (entry/risk/stop order) "
+                      f"available for breakeven trail; will flatten at 15:10 IST.")
 
 
 def square_off_open_positions(broker):
@@ -1069,14 +1108,31 @@ def main():
                 print(f"Position management check failed: {type(e).__name__}: {e}")
             last_manage_time = now_ts
 
+        india_hits = []
+        just_scanned = False
         # Scan for new signals only every 10 min (SCAN_INTERVAL).
         if now_ts - last_scan_time >= SCAN_INTERVAL:
             india_hits = scan_universe("trader/universe_india.txt", limit=500)
             print(f"  India hits: {len(india_hits)}")
+            print(f"Scanning runs in {SCAN_INTERVAL}s.....")
+            last_scan_time = now_ts
+            just_scanned = True
 
         broker = current_broker()
-        ranked = rank_hits(india_hits)
-        best, skipped = select_signal(india_hits, broker, top_n=3)
+        best = None
+        ranked = []
+        skipped = []
+        if just_scanned:
+            ranked = rank_hits(india_hits)
+            best, skipped = select_signal(india_hits, broker, top_n=3)
+        else:
+            # No new scan this cycle; only position management ran above.
+            log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "status": "no_scan_this_cycle"}
+            os.makedirs("trader/state", exist_ok=True)
+            with open("trader/state/auto.json", "a") as f:
+                f.write(json.dumps(log_entry) + "\n")
+            time.sleep(MANAGE_INTERVAL)
+            continue
 
         if best:
             # Compute Nifty 50 regime once; shared across candidates.
@@ -1220,7 +1276,7 @@ def main():
                 os.makedirs("trader/state", exist_ok=True)
                 with open("trader/state/auto.json", "a") as f:
                     f.write(json.dumps(log_entry) + "\n")
-                print(f"Sleeping {MANAGE_INTERVAL}s...")
+                print(f"Managing runs in {MANAGE_INTERVAL}s......")
                 time.sleep(MANAGE_INTERVAL)
                 continue
 
@@ -1407,13 +1463,10 @@ def main():
                 print("No signals found")
                 log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "status": "no_signals"}
 
-        last_scan_time = now_ts
-
         os.makedirs("trader/state", exist_ok=True)
         with open("trader/state/auto.json", "a") as f:
             f.write(json.dumps(log_entry) + "\n")
 
-        print(f"Sleeping {MANAGE_INTERVAL}s...")
         time.sleep(MANAGE_INTERVAL)
 
 

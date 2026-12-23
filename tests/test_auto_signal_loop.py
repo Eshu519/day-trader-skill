@@ -675,6 +675,56 @@ class ManageOpenPositionsTests(unittest.TestCase):
              patch.object(auto_loop, "load_connector", return_value=connector):
             auto_loop.manage_open_positions("groww")
 
+    def test_flattens_on_take_profit_hit(self):
+        plan = {"symbol": "RELIANCE.NS", "entry": 100.0, "risk_per_share": 2.0, "target": 105.0,
+                "orders": [
+                    {"type": "ENTRY", "qty": 10, "order_id": "E1"},
+                    {"type": "STOP_LOSS", "qty": 10, "order_id": "SL1", "price": 98.0},
+                    {"type": "TAKE_PROFIT", "qty": 10, "order_id": "TP1", "price": 105.0},
+                ]}
+        with open("trader/plan.json", "w") as f:
+            json.dump(plan, f)
+
+        flattened = []
+
+        class FakeGroww:
+            def flatten_position(self, sym, qty):
+                flattened.append((sym, qty))
+
+        connector = FakeGroww()
+        with patch.object(auto_loop, "current_ist_datetime",
+                          return_value=datetime.datetime(2026, 12, 14, 10, 0)), \
+             patch.object(auto_loop, "has_in_progress_order", return_value=(True, "open")), \
+             patch.object(auto_loop, "get_broker_ltp", return_value=105.0), \
+             patch.object(auto_loop, "load_connector", return_value=connector):
+            auto_loop.manage_open_positions("groww")
+        self.assertEqual(flattened, [("RELIANCE", 10)])
+
+    def test_no_flatten_before_take_profit(self):
+        plan = {"symbol": "RELIANCE.NS", "entry": 100.0, "risk_per_share": 2.0, "target": 105.0,
+                "orders": [
+                    {"type": "ENTRY", "qty": 10, "order_id": "E1"},
+                    {"type": "STOP_LOSS", "qty": 10, "order_id": "SL1", "price": 98.0},
+                    {"type": "TAKE_PROFIT", "qty": 10, "order_id": "TP1", "price": 105.0},
+                ]}
+        with open("trader/plan.json", "w") as f:
+            json.dump(plan, f)
+
+        flattened = []
+
+        class FakeGroww:
+            def flatten_position(self, sym, qty):
+                flattened.append((sym, qty))
+
+        connector = FakeGroww()
+        with patch.object(auto_loop, "current_ist_datetime",
+                          return_value=datetime.datetime(2026, 12, 14, 10, 0)), \
+             patch.object(auto_loop, "has_in_progress_order", return_value=(True, "open")), \
+             patch.object(auto_loop, "get_broker_ltp", return_value=104.9), \
+             patch.object(auto_loop, "load_connector", return_value=connector):
+            auto_loop.manage_open_positions("groww")
+        self.assertEqual(flattened, [])
+
 
 class SquareOffTests(unittest.TestCase):
     """Tests for 15:10 IST mandatory MIS square-off."""
@@ -766,6 +816,47 @@ class SquareOffTests(unittest.TestCase):
              patch.object(auto_loop, "has_in_progress_order", return_value=(True, "open")), \
              patch.object(auto_loop, "load_connector", return_value=connector):
             auto_loop.manage_open_positions("groww")
+
+
+class ScanManageTimingTests(unittest.TestCase):
+    """Tests that manage runs every 60s and scan runs every 600s."""
+
+    def test_manage_runs_every_60s_scan_every_600s(self):
+        """Simulate main loop timing: manage every 60s, scan every 600s."""
+        manage_call_times = []
+        scan_call_times = []
+        sleep_count = [0]
+        fake_now = [0.0]
+
+        def fake_time_time():
+            return fake_now[0]
+
+        def fake_time_sleep(seconds):
+            fake_now[0] += seconds
+            sleep_count[0] += 1
+            if sleep_count[0] >= 12:  # 12 * 60s = 720s simulated
+                raise StopIteration
+
+        with patch.object(auto_loop.time, "time", fake_time_time), \
+             patch.object(auto_loop.time, "sleep", fake_time_sleep), \
+             patch.object(auto_loop, "is_market_hours", return_value=True), \
+             patch.object(auto_loop, "current_broker", return_value="groww"), \
+             patch.object(auto_loop, "manage_open_positions",
+                          side_effect=lambda b: manage_call_times.append(fake_now[0])), \
+             patch.object(auto_loop, "scan_universe",
+                          side_effect=lambda *a, **k: (scan_call_times.append(fake_now[0]), [])[1]), \
+             patch.object(auto_loop, "rank_hits", return_value=[]), \
+             patch.object(auto_loop, "select_signal", return_value=(None, [])):
+            try:
+                auto_loop.main()
+            except StopIteration:
+                pass
+
+        # Manage runs every 60s: cycles 2-12 (11 times in 720s window)
+        self.assertEqual(len(manage_call_times), 11)
+        # Scan runs every 600s: only at 600s (1 time in 720s window)
+        self.assertEqual(len(scan_call_times), 1)
+        self.assertEqual(scan_call_times[0], 600.0)
 
 
 if __name__ == "__main__":
