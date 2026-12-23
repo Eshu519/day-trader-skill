@@ -1041,7 +1041,10 @@ def square_off_open_positions(broker):
 def main():
     # Position management interval (seconds): check open positions every 60s.
     MANAGE_INTERVAL = 60
+    # Signal scan interval (seconds): scan for new signals every 10 min.
+    SCAN_INTERVAL = 600
     last_manage_time = 0.0
+    last_scan_time = 0.0
 
     while True:
         print(f"\n=== Auto-signal loop: {time.strftime('%Y-%m-%d %H:%M')} ===")
@@ -1066,9 +1069,10 @@ def main():
                 print(f"Position management check failed: {type(e).__name__}: {e}")
             last_manage_time = now_ts
 
-        print("Scanning India universe...")
-        india_hits = scan_universe("trader/universe_india.txt", limit=500)
-        print(f"  India hits: {len(india_hits)}")
+        # Scan for new signals only every 10 min (SCAN_INTERVAL).
+        if now_ts - last_scan_time >= SCAN_INTERVAL:
+            india_hits = scan_universe("trader/universe_india.txt", limit=500)
+            print(f"  India hits: {len(india_hits)}")
 
         broker = current_broker()
         ranked = rank_hits(india_hits)
@@ -1402,6 +1406,8 @@ def main():
             else:
                 print("No signals found")
                 log_entry = {"t": time.strftime("%Y-%m-%d %H:%M"), "status": "no_signals"}
+
+        last_scan_time = now_ts
 
         os.makedirs("trader/state", exist_ok=True)
         with open("trader/state/auto.json", "a") as f:
